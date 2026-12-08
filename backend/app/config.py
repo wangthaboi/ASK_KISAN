@@ -35,6 +35,7 @@ GROQ_BASE_URL = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1")
 
 # Fallback Flag (default fallback if Supabase DB is unreachable)
 ENABLE_GROQ_FALLBACK = os.getenv("ENABLE_GROQ_FALLBACK", "true").lower() in ("true", "1", "yes")
+GEMINI_FAILOVER_COOLDOWN_SECONDS = int(os.getenv("GEMINI_FAILOVER_COOLDOWN_SECONDS", "60"))
 
 # Active Chat Model
 CHAT_MODEL = GEMINI_MODEL if LLM_PROVIDER == "gemini" else GROQ_MODEL

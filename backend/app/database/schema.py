@@ -34,6 +34,7 @@ users_table = Table(
     Column("user_type", String(50), nullable=False, server_default="Free"),
     Column("onboarding_step", String(50), nullable=False, server_default="ask_name"),
     Column("name_changes_count", Integer, nullable=False, server_default="0"),
+    Column("pending_question", Text, nullable=True),
     Column("created_at", DateTime, server_default=func.now()),
     Column("updated_at", DateTime, server_default=func.now(), onupdate=func.now()),
 )
@@ -89,6 +90,31 @@ DEFAULT_SETTINGS = [
         "key": "primary_llm_provider",
         "value": "gemini",
         "description": "Primary LLM provider to use for chat and advisories (gemini or groq)",
+    },
+    {
+        "key": "enable_voice_messaging",
+        "value": "false",
+        "description": "Operational status of WhatsApp voice/audio message processing",
+    },
+    {
+        "key": "config_enable_voice_messaging",
+        "value": "false",
+        "description": "Admin configured baseline for voice processing (persists across failovers)",
+    },
+    {
+        "key": "enable_crop_image_diagnosis",
+        "value": "false",
+        "description": "Operational status of crop photo disease diagnosis",
+    },
+    {
+        "key": "config_enable_crop_image_diagnosis",
+        "value": "false",
+        "description": "Admin configured baseline for crop photo diagnosis",
+    },
+    {
+        "key": "gemini_circuit_breaker_active",
+        "value": "false",
+        "description": "Flag indicating active failover status due to Gemini rate limits",
     },
 ]
 
@@ -189,6 +215,9 @@ def init_db(target_engine=None):
             if "phone_number" not in existing_cols:
                 with eng.begin() as conn:
                     conn.execute(text("ALTER TABLE users ADD COLUMN phone_number VARCHAR(32)"))
+            if "pending_question" not in existing_cols:
+                with eng.begin() as conn:
+                    conn.execute(text("ALTER TABLE users ADD COLUMN pending_question TEXT"))
     except Exception as exc:
         logger.warning("Could not verify/migrate users table columns: %s", exc)
 

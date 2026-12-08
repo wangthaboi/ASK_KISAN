@@ -10,18 +10,24 @@ from app.config import (
     ENABLE_GROQ_FALLBACK,
     GEMINI_API_KEY,
     GEMINI_BASE_URL,
+    GEMINI_FAILOVER_COOLDOWN_SECONDS,
     GEMINI_MODEL,
     GROQ_API_KEY,
     GROQ_BASE_URL,
     GROQ_MODEL,
     LLM_PROVIDER,
 )
-from app.database.schema import get_app_setting
+from app.database.schema import get_app_setting, set_app_setting
 from app.rag.retrieval import RetrievedRecord, format_context, retrieve
 from app.services.user_service import (
+    clear_pending_location_question,
     get_or_create_user,
-    handle_onboarding_turn,
     get_user_tier_history_limit,
+    handle_location_update_turn,
+    is_valid_location_reply,
+    needs_user_location,
+    save_user_location,
+    set_pending_location_question,
 )
 from app.services.token_service import (
     check_daily_quota,
@@ -51,6 +57,7 @@ GROUNDED ADVISORY GUIDELINES (When question is agricultural):
   3. Start your response with:
      "⚠️ General Advisory: No specific verified record was found in Ask Kisan's local database for this query. Here is general guidance based on agricultural best practices:"
   4. Emphasize safety: advise the farmer to verify specific chemical or pesticide dosages with their local Krishi Vigyan Kendra (KVK) or the toll-free Kisan Call Center (1551).
+- PERSONALIZATION: When the farmer's Name is provided in FARMER PROFILE CONTEXT, greet or address them naturally and respectfully by their name (e.g., "Namaste {Name}, ...") in your reply. When Location is provided, tailor crop, soil, climate, and scheme advice specifically to that region.
 - Keep the response practical, concise, and in the language requested by the farmer when possible.
 
 FOLLOW-UP SUGGESTIONS:
@@ -77,6 +84,7 @@ GENERAL ADVISORY GUIDELINES (When question is agricultural):
 - Start your response with:
   "⚠️ General Advisory: No specific verified record was found in Ask Kisan's local database for this query. Here is general guidance based on agricultural best practices:"
 - Emphasize safety: explicitly advise the farmer to verify specific chemical or pesticide dosages and state-specific scheme procedures with their local Krishi Vigyan Kendra (KVK) or the toll-free Kisan Call Center (1551).
+- PERSONALIZATION: When the farmer's Name is provided in FARMER PROFILE CONTEXT, greet or address them naturally and respectfully by their name (e.g., "Namaste {Name}, ...") in your reply. When Location is provided, tailor crop, soil, climate, and scheme advice specifically to that region.
 - Keep the response concise, practical, and in the language requested by the farmer.
 
 FOLLOW-UP SUGGESTIONS:
@@ -148,6 +156,92 @@ def is_rate_limit_or_quota_error(exc: Exception) -> bool:
     return any(indicator in err_str for indicator in quota_indicators)
 
 
+# In-memory circuit breaker cooldown timestamp
+_GEMINI_COOLDOWN_UNTIL: float = 0.0
+
+
+def trigger_gemini_failover() -> None:
+    """Activate Gemini circuit breaker cooldown and temporarily disable operational multimodal flags."""
+    global _GEMINI_COOLDOWN_UNTIL
+    import time
+    _GEMINI_COOLDOWN_UNTIL = time.time() + GEMINI_FAILOVER_COOLDOWN_SECONDS
+    logger.warning(
+        "Gemini rate limit or quota exceeded. Failing over to Groq for %s seconds. Multimodal flags disabled.",
+        GEMINI_FAILOVER_COOLDOWN_SECONDS,
+    )
+    try:
+        set_app_setting("gemini_circuit_breaker_active", "true")
+        set_app_setting("enable_voice_messaging", "false")
+        set_app_setting("enable_crop_image_diagnosis", "false")
+    except Exception as exc:
+        logger.warning("Could not persist circuit breaker status to app_settings: %s", exc)
+
+
+def check_and_recover_gemini_status() -> bool:
+    """Check if Gemini cooldown has elapsed and restore multimodal flags based on baseline config."""
+    global _GEMINI_COOLDOWN_UNTIL
+    import time
+    now = time.time()
+    if _GEMINI_COOLDOWN_UNTIL > 0:
+        if now < _GEMINI_COOLDOWN_UNTIL:
+            return False  # Still in cooldown
+        # Cooldown expired! Recover state
+        _GEMINI_COOLDOWN_UNTIL = 0.0
+        logger.info("Gemini cooldown expired. Circuit breaker reset. Restoring multimodal flags based on config.")
+        try:
+            set_app_setting("gemini_circuit_breaker_active", "false")
+            voice_cfg = get_app_setting("config_enable_voice_messaging", default="false")
+            is_voice_cfg_on = str(voice_cfg).strip().lower() in ("true", "1", "yes", "on", "enabled")
+            set_app_setting("enable_voice_messaging", "true" if is_voice_cfg_on else "false")
+
+            img_cfg = get_app_setting("config_enable_crop_image_diagnosis", default="false")
+            is_img_cfg_on = str(img_cfg).strip().lower() in ("true", "1", "yes", "on", "enabled")
+            set_app_setting("enable_crop_image_diagnosis", "true" if is_img_cfg_on else "false")
+        except Exception as exc:
+            logger.warning("Could not restore multimodal flags in app_settings after recovery: %s", exc)
+        return True
+    return True
+
+
+def is_gemini_available() -> bool:
+    """Return True if Gemini is configured, not hardcoded to Groq, and not in rate-limit cooldown."""
+    if not GEMINI_API_KEY:
+        return False
+    primary = get_app_setting("primary_llm_provider", default=LLM_PROVIDER).lower()
+    if primary == "groq":
+        return False
+    return check_and_recover_gemini_status()
+
+
+def is_voice_messaging_enabled() -> bool:
+    """Check if WhatsApp voice messaging is currently enabled and supported by the active LLM."""
+    if not is_gemini_available():
+        return False
+    val = get_app_setting("enable_voice_messaging", default="false")
+    return str(val).strip().lower() in ("true", "1", "yes", "on", "enabled")
+
+
+def is_crop_image_diagnosis_enabled() -> bool:
+    """Check if crop photo disease diagnosis is currently enabled and supported by the active LLM."""
+    if not is_gemini_available():
+        return False
+    val = get_app_setting("enable_crop_image_diagnosis", default="false")
+    return str(val).strip().lower() in ("true", "1", "yes", "on", "enabled")
+
+
+def set_multimodal_feature_config(feature: str, enabled: bool) -> None:
+    """Update baseline config for voice or image diagnosis and sync operational flag if Gemini is available."""
+    val_str = "true" if enabled else "false"
+    if feature == "voice":
+        set_app_setting("config_enable_voice_messaging", val_str)
+        if is_gemini_available():
+            set_app_setting("enable_voice_messaging", val_str)
+    elif feature in ("image", "photo"):
+        set_app_setting("config_enable_crop_image_diagnosis", val_str)
+        if is_gemini_available():
+            set_app_setting("enable_crop_image_diagnosis", val_str)
+
+
 def is_groq_fallback_enabled() -> bool:
     """Check if Groq fallback is enabled, consulting Supabase app_settings then config."""
     db_val = get_app_setting("enable_groq_fallback", default=None)
@@ -157,15 +251,24 @@ def is_groq_fallback_enabled() -> bool:
 
 
 def get_active_provider() -> str:
-    """Determine active LLM provider based on settings and available keys."""
+    """Determine active LLM provider based on settings, cooldown, and available keys."""
+    # If explicitly configured or monkeypatched to groq, respect it directly
     if LLM_PROVIDER == "groq":
         return "groq"
-    if LLM_PROVIDER == "gemini":
+
+    db_val = get_app_setting("primary_llm_provider", default=None)
+    primary = (db_val or LLM_PROVIDER or "gemini").lower()
+    if primary == "gemini":
+        # If Gemini is currently in circuit breaker cooldown, use Groq fallback if enabled
+        if not check_and_recover_gemini_status():
+            if is_groq_fallback_enabled() and GROQ_API_KEY:
+                return "groq-fallback"
         return "gemini"
-    if GEMINI_API_KEY:
-        return "gemini"
+
     if GROQ_API_KEY:
         return "groq"
+    if GEMINI_API_KEY:
+        return "gemini"
     return "gemini"
 
 
@@ -209,10 +312,7 @@ def execute_chat_completion(
             return answer, tokens, "gemini"
         except Exception as exc:
             if is_rate_limit_or_quota_error(exc) and is_groq_fallback_enabled() and GROQ_API_KEY:
-                logger.warning(
-                    "Gemini rate limit or quota exceeded. Falling back to Groq.",
-                    exc_info=exc,
-                )
+                trigger_gemini_failover()
                 groq_client = get_groq_client()
                 response = groq_client.chat.completions.create(
                     model=GROQ_MODEL,
@@ -230,7 +330,7 @@ def execute_chat_completion(
                 return answer, tokens, "groq-fallback"
             raise exc
 
-    # Default to Groq
+    # Direct Groq or Groq Fallback during active cooldown
     client = get_groq_client()
     response = client.chat.completions.create(
         model=GROQ_MODEL,
@@ -245,7 +345,23 @@ def execute_chat_completion(
         if getattr(response, "usage", None)
         else 0
     )
-    return answer, tokens, "groq"
+    return answer, tokens, "groq-fallback" if provider == "groq-fallback" else "groq"
+
+
+def build_user_context(user: dict | None) -> str:
+    """Build FARMER PROFILE CONTEXT whenever the farmer's name or location is known."""
+    if not user:
+        return ""
+    parts = []
+    name = (user.get("name") or "").strip()
+    location = (user.get("location") or "").strip()
+    if name:
+        parts.append(f"Name: {name}")
+    if location:
+        parts.append(f"Location: {location}")
+    if not parts:
+        return ""
+    return "\n\nFARMER PROFILE CONTEXT:\n" + ". ".join(parts) + "."
 
 
 def answer_question(
@@ -253,6 +369,7 @@ def answer_question(
     language: str,
     user_id: str | None = None,
     phone_number: str | None = None,
+    display_name: str | None = None,
 ) -> tuple[str, list[str] | None]:
     """Retrieve authoritative context or fall back to domain-guarded LLM with user quotas and history memory."""
     active_provider = get_active_provider()
@@ -263,20 +380,24 @@ def answer_question(
     elif not GEMINI_API_KEY and not GROQ_API_KEY:
         raise RuntimeError("The query service is not configured with an LLM API key.")
 
-    # 1. User Onboarding & Rate Limit Guardrails
+    # 1. User Profile, Location Flow & Rate Limit Guardrails
     user = None
     history = []
     effective_user_id = user_id
+    effective_question = question
+    is_resolving_pending_location = False
+
     if user_id:
-        user = get_or_create_user(user_id, phone_number=phone_number)
+        user = get_or_create_user(user_id, phone_number=phone_number, display_name=display_name)
         effective_user_id = user["user_id"]
-        # Check if onboarding steps (name, location) are active
-        onboarding_msg = handle_onboarding_turn(user, question)
-        if onboarding_msg:
+
+        # Check explicit location change intent / updating_location state
+        loc_update_msg = handle_location_update_turn(user, question)
+        if loc_update_msg:
             record_token_usage(effective_user_id, 0)
             save_chat_turn(effective_user_id, "user", question, tokens=0)
-            save_chat_turn(effective_user_id, "assistant", onboarding_msg, tokens=0)
-            return onboarding_msg, ["onboarding"]
+            save_chat_turn(effective_user_id, "assistant", loc_update_msg, tokens=0)
+            return loc_update_msg, ["location-update"]
 
         # Check daily token quota
         user_type = user.get("user_type", "Free")
@@ -287,62 +408,87 @@ def answer_question(
             save_chat_turn(effective_user_id, "assistant", quota_msg, tokens=0)
             return quota_msg, ["quota-exceeded"]
 
+        # Handle Turn 2 when awaiting location for a saved pending question
+        if user.get("onboarding_step") == "awaiting_location_for_query":
+            saved_pending = (user.get("pending_question") or "").strip()
+            if saved_pending and not is_blatantly_out_of_scope(question) and is_valid_location_reply(question):
+                cleaned_loc = save_user_location(effective_user_id, question)
+                user["location"] = cleaned_loc
+                user["onboarding_step"] = "completed"
+                user["pending_question"] = None
+                effective_question = saved_pending
+                is_resolving_pending_location = True
+            else:
+                clear_pending_location_question(effective_user_id)
+                user["onboarding_step"] = "completed"
+                user["pending_question"] = None
+
         # Fetch sliding window conversation history
         history_limit = get_user_tier_history_limit(user_type)
         history = get_recent_history(effective_user_id, limit=history_limit)
 
-    if is_blatantly_out_of_scope(question):
+    if is_blatantly_out_of_scope(effective_question):
         if effective_user_id:
             record_token_usage(effective_user_id, 0)
             save_chat_turn(effective_user_id, "user", question, tokens=0)
             save_chat_turn(effective_user_id, "assistant", OUT_OF_SCOPE_REFUSAL, tokens=0)
         return OUT_OF_SCOPE_REFUSAL, ["out-of-scope"]
 
-    results = retrieve(question)
-    sources = source_references(results)
+    # Handle Turn 1: Ask for location just-in-time if missing and question requires local context
+    if (
+        user
+        and effective_user_id
+        and not is_resolving_pending_location
+        and not (user.get("location") or "").strip()
+        and needs_user_location(effective_question)
+    ):
+        set_pending_location_question(effective_user_id, effective_question)
+        user_name = (user.get("name") or "").strip()
+        greeting = f"Namaste {user_name}! 🙏 " if user_name else ""
+        ask_loc_msg = f"{greeting}Where are you located (Town/City/District and State)?"
+        record_token_usage(effective_user_id, 0)
+        save_chat_turn(effective_user_id, "user", question, tokens=0)
+        save_chat_turn(effective_user_id, "assistant", ask_loc_msg, tokens=0)
+        return ask_loc_msg, ["location-request"]
 
-    # Build prompt context with user location if known
-    user_context = ""
-    if user and user.get("location"):
-        user_context = f"\n\nFARMER PROFILE CONTEXT:\nLocation: {user['location']}. Name: {user.get('name') or 'Farmer'}."
+    # Enrich retrieval & prompt when answering a location-dependent question with a known location
+    saved_location = (user.get("location") or "").strip() if user else ""
+    retrieval_query = (
+        f"{effective_question} in {saved_location}"
+        if saved_location and (is_resolving_pending_location or needs_user_location(effective_question))
+        else effective_question
+    )
+
+    results = retrieve(retrieval_query)
+    sources = source_references(results)
+    user_context = build_user_context(user)
+
+    prompt_question = (
+        f"{effective_question} (Farmer's location: {saved_location})"
+        if is_resolving_pending_location and saved_location
+        else effective_question
+    )
 
     if not results:
-        # LLM Fallover: answers with domain guardrails and safety disclaimer
-        fallover_prompt = FALLOVER_SYSTEM_PROMPT + user_context
-        messages = [
-            {"role": "system", "content": fallover_prompt},
-            *history,
-            {
-                "role": "user",
-                "content": (
-                    f"Requested response language: {language}\n\n"
-                    f"Farmer question: {question}"
-                ),
-            },
-        ]
-        answer, tokens_used, _ = execute_chat_completion(messages, temperature=0.2)
+        system_prompt = FALLOVER_SYSTEM_PROMPT + user_context
+        user_content = (
+            f"Requested response language: {language}\n\n"
+            f"Farmer question: {prompt_question}"
+        )
+        return_sources = ["general-advisory"]
+    else:
+        system_prompt = SYSTEM_PROMPT + user_context
+        user_content = (
+            f"Requested response language: {language}\n\n"
+            f"Farmer question: {prompt_question}\n\n"
+            f"Verified source material:\n{format_context(results)}"
+        )
+        return_sources = sources
 
-        # Record tokens and conversation history
-        if effective_user_id:
-            record_token_usage(effective_user_id, tokens_used)
-            save_chat_turn(effective_user_id, "user", question, tokens=0)
-            save_chat_turn(effective_user_id, "assistant", answer, tokens=tokens_used)
-
-        return answer, ["general-advisory"]
-
-    # Grounded RAG answer with verified sources
-    system_prompt = SYSTEM_PROMPT + user_context
     messages = [
         {"role": "system", "content": system_prompt},
         *history,
-        {
-            "role": "user",
-            "content": (
-                f"Requested response language: {language}\n\n"
-                f"Farmer question: {question}\n\n"
-                f"Verified source material:\n{format_context(results)}"
-            ),
-        },
+        {"role": "user", "content": user_content},
     ]
     answer, tokens_used, _ = execute_chat_completion(messages, temperature=0.2)
 
@@ -352,4 +498,4 @@ def answer_question(
         save_chat_turn(effective_user_id, "user", question, tokens=0)
         save_chat_turn(effective_user_id, "assistant", answer, tokens=tokens_used)
 
-    return answer, sources
+    return answer, return_sources

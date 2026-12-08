@@ -25,6 +25,39 @@ LOCATION_CHANGE_PATTERNS = [
     r"\b(?:my\s+location\s+is\s+wrong|wrong\s+location|moved\s+to|shifted\s+to)\b",
 ]
 
+EXPLICIT_LOCAL_PATTERNS = [
+    r"\b(?:my|our)\s+(?:location|area|region|district|state|city|town|village|place|farm|land|zone|climate|weather|soil|mandi|market)\b",
+    r"\b(?:around\s+here|locally|nearby|where\s+i\s+(?:live|stay|farm|am)|this\s+(?:area|district|state|region|place|village|town|city))\b",
+    r"\b(?:grow|plant|sow|weather|mandi|scheme|subsidy)\s+here\b",
+]
+
+IMPLIED_LOCAL_PATTERNS = [
+    r"\b(?:what|which)\s+crops?\s+(?:can|should|could|to)\s+(?:i|we)?\s*(?:grow|plant|sow|cultivate)\b",
+    r"\bbest\s+crops?\s+(?:to|for)\s+(?:grow|sow|plant|cultivate)\b",
+    r"\b(?:today'?s?|this\s+week'?s?)\s+weather\b",
+    r"\b(?:nearest|nearby)\s+(?:mandi|krishi|kvk|market)\b",
+]
+
+NON_LOCATION_IN_WORDS = {
+    "kharif", "rabi", "zaid", "summer", "winter", "monsoon", "rainy", "spring",
+    "autumn", "season", "seasons", "soil", "clay", "loam", "sandy", "pot",
+    "pots", "farm", "field", "fields", "garden", "india", "january", "february",
+    "march", "april", "may", "june", "july", "august", "september", "october",
+    "november", "december",
+}
+
+QUESTION_STARTERS = (
+    "what ", "how ", "when ", "which ", "why ", "where ", "who ", "whom ",
+    "can ", "could ", "should ", "would ", "is ", "are ", "do ", "does ",
+    "tell ", "explain ", "give ", "list ", "suggest ", "recommend ", "help ",
+    "kya ", "kaise ", "kab ", "kaun ", "kahan ", "kyon ",
+)
+
+GREETING_WORDS = {"hi", "hello", "hey", "namaste", "namaskar", "pranam", "ok", "okay", "thanks", "thank you"}
+
+# In-memory fallback only if database is temporarily unreachable
+_FALLBACK_STATE: dict[str, dict] = {}
+
 
 def is_name_change_intent(text: str) -> bool:
     """Detect if the user is asking to update or correct their registered name."""
@@ -38,15 +71,64 @@ def is_location_change_intent(text: str) -> bool:
     return any(re.search(pat, t, re.IGNORECASE) for pat in LOCATION_CHANGE_PATTERNS)
 
 
-def get_or_create_user(user_id: str, phone_number: str | None = None) -> dict:
+def needs_user_location(question: str) -> bool:
+    """Return True if the question relies on the user's location and doesn't already name one."""
+    t = question.lower().strip()
+    if not t:
+        return False
+
+    if any(re.search(pat, t, re.IGNORECASE) for pat in EXPLICIT_LOCAL_PATTERNS):
+        return True
+
+    if any(re.search(pat, t, re.IGNORECASE) for pat in IMPLIED_LOCAL_PATTERNS):
+        # Check if user already specified a concrete place (e.g. "in Kalimpong", "for Nashik")
+        match = re.search(r"\b(?:in|at|near|around|for)\s+([a-zA-Z][a-zA-Z\s,.-]{2,40})$", t.rstrip("?!. "))
+        if match:
+            candidate_words = [w.strip("., ") for w in match.group(1).split() if w.strip("., ")]
+            if any(w not in NON_LOCATION_IN_WORDS and w not in {"my", "our", "the", "a", "an", "this"} for w in candidate_words):
+                return False
+        return True
+
+    return False
+
+
+def is_valid_location_reply(text: str) -> bool:
+    """Guard against saving a new question, greeting, or long prose as a location."""
+    cleaned = text.strip().strip(".,!? ")
+    if not cleaned or len(cleaned) < 2 or len(cleaned) > 100:
+        return False
+    if "?" in text:
+        return False
+    lowered = cleaned.lower()
+    if lowered in GREETING_WORDS:
+        return False
+    if any(lowered.startswith(prefix) for prefix in QUESTION_STARTERS):
+        return False
+    if is_name_change_intent(cleaned) or is_location_change_intent(cleaned):
+        return False
+    if "http://" in lowered or "https://" in lowered:
+        return False
+    # Require at least some alphabetic characters (place name) unless valid 6-digit Indian PIN
+    if not re.search(r"[a-zA-Z\u0900-\u097F]", cleaned) and not re.fullmatch(r"\d{6}", cleaned):
+        return False
+    return True
+
+
+def get_or_create_user(
+    user_id: str,
+    phone_number: str | None = None,
+    display_name: str | None = None,
+) -> dict:
     """Look up a user by user_id (BSUID) or create/migrate a user profile.
 
     If user_id is not found, but phone_number is provided and matches an existing
     user_id or phone_number, migrate that user record to the new user_id (BSUID)
-    without duplicating user records.
+    without duplicating user records. If display_name is provided and the user's
+    stored name is empty, populate it automatically.
     """
     user_id = str(user_id).strip()
     phone = str(phone_number).strip() if phone_number else None
+    clean_name = str(display_name).strip()[:255] if display_name and str(display_name).strip() else None
 
     try:
         with engine.begin() as conn:
@@ -55,14 +137,18 @@ def get_or_create_user(user_id: str, phone_number: str | None = None) -> dict:
             ).mappings().fetchone()
 
             if row:
-                # Update phone_number if missing and provided
+                updates: dict[str, str] = {}
                 if phone and not row.get("phone_number"):
+                    updates["phone_number"] = phone
+                if clean_name and not (row.get("name") or "").strip():
+                    updates["name"] = clean_name
+                if updates:
                     conn.execute(
                         update(users_table)
                         .where(users_table.c.user_id == user_id)
-                        .values(phone_number=phone)
+                        .values(**updates)
                     )
-                    return {**dict(row), "phone_number": phone}
+                    return {**dict(row), **updates}
                 return dict(row)
 
             # Check if an existing user was registered by phone number previously
@@ -81,15 +167,17 @@ def get_or_create_user(user_id: str, phone_number: str | None = None) -> dict:
                     if old_id != user_id:
                         # Migrate existing user record to new BSUID
                         # 1. Insert new row with new user_id copying all attributes
+                        resolved_name = existing_phone_user.get("name") or clean_name
                         conn.execute(
                             users_table.insert().values(
                                 user_id=user_id,
                                 phone_number=phone,
-                                name=existing_phone_user.get("name"),
+                                name=resolved_name,
                                 location=existing_phone_user.get("location"),
                                 user_type=existing_phone_user.get("user_type", "Free"),
                                 onboarding_step=existing_phone_user.get("onboarding_step", "ask_name"),
                                 name_changes_count=existing_phone_user.get("name_changes_count", 0),
+                                pending_question=existing_phone_user.get("pending_question"),
                             )
                         )
                         # 2. Update child table records to reference new BSUID
@@ -114,11 +202,12 @@ def get_or_create_user(user_id: str, phone_number: str | None = None) -> dict:
                         if migrated_row:
                             return dict(migrated_row)
 
-            # Create new user in onboarding state
+            # Create new user in onboarding state (storing WhatsApp display name if provided)
             conn.execute(
                 users_table.insert().values(
                     user_id=user_id,
                     phone_number=phone,
+                    name=clean_name,
                     user_type="Free",
                     onboarding_step="ask_name",
                     name_changes_count=0,
@@ -127,11 +216,12 @@ def get_or_create_user(user_id: str, phone_number: str | None = None) -> dict:
             return {
                 "user_id": user_id,
                 "phone_number": phone,
-                "name": None,
+                "name": clean_name,
                 "location": None,
                 "user_type": "Free",
                 "onboarding_step": "ask_name",
                 "name_changes_count": 0,
+                "pending_question": None,
                 "is_new": True,
             }
     except Exception as exc:
@@ -140,15 +230,124 @@ def get_or_create_user(user_id: str, phone_number: str | None = None) -> dict:
             user_id,
             exc,
         )
+        cached = _FALLBACK_STATE.get(user_id, {})
         return {
             "user_id": user_id,
             "phone_number": phone,
-            "name": None,
-            "location": None,
+            "name": clean_name or cached.get("name"),
+            "location": cached.get("location"),
             "user_type": "Free",
-            "onboarding_step": "completed",
+            "onboarding_step": cached.get("onboarding_step", "completed"),
             "name_changes_count": 0,
+            "pending_question": cached.get("pending_question"),
         }
+
+
+def set_pending_location_question(user_id: str, question: str) -> None:
+    """Save the user's question while waiting for them to provide their location."""
+    user_id = str(user_id).strip()
+    _FALLBACK_STATE[user_id] = {
+        **_FALLBACK_STATE.get(user_id, {}),
+        "onboarding_step": "awaiting_location_for_query",
+        "pending_question": question,
+    }
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                update(users_table)
+                .where(users_table.c.user_id == user_id)
+                .values(
+                    onboarding_step="awaiting_location_for_query",
+                    pending_question=question,
+                )
+            )
+    except Exception as exc:
+        logger.warning("Could not save pending_question for %s: %s", user_id, exc)
+
+
+def clear_pending_location_question(user_id: str) -> None:
+    """Clear any saved pending question and restore onboarding_step to completed."""
+    user_id = str(user_id).strip()
+    if user_id in _FALLBACK_STATE:
+        _FALLBACK_STATE[user_id]["onboarding_step"] = "completed"
+        _FALLBACK_STATE[user_id]["pending_question"] = None
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                update(users_table)
+                .where(users_table.c.user_id == user_id)
+                .values(onboarding_step="completed", pending_question=None)
+            )
+    except Exception as exc:
+        logger.warning("Could not clear pending_question for %s: %s", user_id, exc)
+
+
+def save_user_location(user_id: str, location: str) -> str:
+    """Clean and persist user's location to users.location and clear any pending question."""
+    user_id = str(user_id).strip()
+    cleaned_loc = location.strip().strip(".,!? ")[:255]
+    _FALLBACK_STATE[user_id] = {
+        **_FALLBACK_STATE.get(user_id, {}),
+        "location": cleaned_loc,
+        "onboarding_step": "completed",
+        "pending_question": None,
+    }
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                update(users_table)
+                .where(users_table.c.user_id == user_id)
+                .values(
+                    location=cleaned_loc,
+                    onboarding_step="completed",
+                    pending_question=None,
+                )
+            )
+    except Exception as exc:
+        logger.warning("Could not save location for %s: %s", user_id, exc)
+    return cleaned_loc
+
+
+def handle_location_update_turn(user: dict, message_text: str) -> str | None:
+    """Handle explicit requests to change location and location update replies."""
+    step = user.get("onboarding_step")
+    user_id = user["user_id"]
+
+    if step == "updating_location":
+        if is_valid_location_reply(message_text):
+            cleaned_loc = save_user_location(user_id, message_text)
+            user["location"] = cleaned_loc
+            return (
+                f"Your location has been updated to {cleaned_loc}! 🌾\n\n"
+                "All upcoming weather, sowing, and agricultural advisories will now be tailored to this region. "
+                "How can I assist you with your farming today?"
+            )
+        # User asked a normal question instead of providing a location; reset and proceed
+        clear_pending_location_question(user_id)
+        return None
+
+    if is_location_change_intent(message_text):
+        _FALLBACK_STATE[user_id] = {
+            **_FALLBACK_STATE.get(user_id, {}),
+            "onboarding_step": "updating_location",
+        }
+        try:
+            with engine.begin() as conn:
+                conn.execute(
+                    update(users_table)
+                    .where(users_table.c.user_id == user_id)
+                    .values(onboarding_step="updating_location")
+                )
+        except Exception as exc:
+            logger.warning("Could not initiate location update for %s: %s", user_id, exc)
+        user_name = (user.get("name") or "").strip()
+        prefix = f"Sure, {user_name}! " if user_name else "Sure! "
+        return (
+            f"{prefix}Please enter your new location (Town/City/District and State) so we can provide "
+            "accurate local crop, soil, and weather advisories for your area:"
+        )
+
+    return None
 
 
 def handle_onboarding_turn(user: dict, message_text: str) -> str | None:

@@ -71,24 +71,36 @@ def test_user_onboarding_state_machine():
     assert res is None
 
 
-def test_onboarding_saves_chat_history_and_initializes_usage():
+def test_new_user_bypasses_onboarding_and_records_history_and_usage(monkeypatch):
+    """Verify new users can ask questions directly without name/location prompts."""
+    monkeypatch.setattr(query, "LLM_PROVIDER", "groq")
+    monkeypatch.setattr(query, "GROQ_API_KEY", "mock_groq_key")
+
+    mock_client = MagicMock()
+    mock_choice = MagicMock()
+    mock_choice.message.content = "Namaste! Ask me any farming question."
+    mock_client.chat.completions.create.return_value.choices = [mock_choice]
+    mock_client.chat.completions.create.return_value.usage = MagicMock(total_tokens=45)
+    monkeypatch.setattr(query, "get_groq_client", lambda: mock_client)
+
     phone = "919876500000"
     answer, sources = query.answer_question("Namaste", "auto", user_id=phone, phone_number=phone)
-    assert "official full name" in answer
-    assert sources == ["onboarding"]
+    assert "official full name" not in answer
+    assert "Namaste! Ask me any farming question." in answer
+    assert sources != ["onboarding"]
 
-    # Verify chat history saved user prompt and bot greeting
+    # Verify chat history saved user prompt and assistant response
     hist = history_service.get_recent_history(phone)
     assert len(hist) == 2
     assert hist[0]["role"] == "user"
     assert hist[0]["content"] == "Namaste"
     assert hist[1]["role"] == "assistant"
-    assert "official full name" in hist[1]["content"]
+    assert "Namaste! Ask me any farming question." in hist[1]["content"]
 
-    # Verify daily token usage initialized with 1 request
+    # Verify daily token usage recorded
     has_quota, used, limit = token_service.check_daily_quota(phone, "Free")
     assert has_quota is True
-    assert used == 0
+    assert used == 45
 
 
 def test_token_quota_enforcement():
@@ -152,30 +164,64 @@ def test_chat_history_sliding_window():
     assert history[3] == {"role": "assistant", "content": "Answer 4"}
 
 
-def test_query_integration_with_user_onboarding(monkeypatch):
+def test_chat_history_prunes_beyond_tier_limit_plus_buffer():
+    """Verify save_chat_turn keeps (max_history_messages + 5) * 2 rows and prunes Q&A pairs together."""
+    from sqlalchemy import select, update
+    from app.database.schema import chat_history_table, users_table
+    from app.database.db import engine
+
+    free_user = "919800111000"
+    pro_user = "919800222000"
+    user_service.get_or_create_user(free_user)
+    user_service.get_or_create_user(pro_user)
+    with engine.begin() as conn:
+        conn.execute(
+            update(users_table).where(users_table.c.user_id == pro_user).values(user_type="Pro")
+        )
+
+    # Insert 13 full Q&A turns (26 rows) for Free user (limit = (6 + 5) * 2 = 22 rows = 11 Q&A pairs)
+    for i in range(1, 14):
+        history_service.save_chat_turn(free_user, "user", f"Free Q{i}")
+        history_service.save_chat_turn(free_user, "assistant", f"Free A{i}")
+
+    # Insert 17 full Q&A turns (34 rows) for Pro user (limit = (10 + 5) * 2 = 30 rows = 15 Q&A pairs)
+    for i in range(1, 18):
+        history_service.save_chat_turn(pro_user, "user", f"Pro Q{i}")
+        history_service.save_chat_turn(pro_user, "assistant", f"Pro A{i}")
+
+    with engine.connect() as conn:
+        free_rows = conn.execute(
+            select(chat_history_table.c.role, chat_history_table.c.content)
+            .where(chat_history_table.c.user_id == free_user)
+            .order_by(chat_history_table.c.id.asc())
+        ).fetchall()
+        pro_rows = conn.execute(
+            select(chat_history_table.c.role, chat_history_table.c.content)
+            .where(chat_history_table.c.user_id == pro_user)
+            .order_by(chat_history_table.c.id.asc())
+        ).fetchall()
+
+    # Oldest 2 pairs (Q1/A1, Q2/A2) pruned together -> starts cleanly at Q3/A3
+    assert len(free_rows) == 22
+    assert tuple(free_rows[0]) == ("user", "Free Q3")
+    assert tuple(free_rows[1]) == ("assistant", "Free A3")
+    assert tuple(free_rows[-2]) == ("user", "Free Q13")
+    assert tuple(free_rows[-1]) == ("assistant", "Free A13")
+
+    # Oldest 2 pairs (Q1/A1, Q2/A2) pruned together -> starts cleanly at Q3/A3
+    assert len(pro_rows) == 30
+    assert tuple(pro_rows[0]) == ("user", "Pro Q3")
+    assert tuple(pro_rows[1]) == ("assistant", "Pro A3")
+    assert tuple(pro_rows[-2]) == ("user", "Pro Q17")
+    assert tuple(pro_rows[-1]) == ("assistant", "Pro A17")
+
+
+def test_query_integration_direct_question_without_onboarding(monkeypatch):
+    """Verify /query answers a new user's question directly and tracks tokens and history."""
     monkeypatch.setattr(query, "LLM_PROVIDER", "groq")
     monkeypatch.setattr(query, "GROQ_API_KEY", "mock_groq_key")
     phone = "919000111222"
 
-    # Turn 1: New user gets onboarding name prompt
-    res1 = client.post("/query", json={"question": "Namaste", "user_id": phone})
-    assert res1.status_code == 200
-    assert "official full name (government name)" in res1.json()["answer"]
-    assert res1.json()["sources"] == ["onboarding"]
-
-    # Turn 2: User provides name
-    res2 = client.post("/query", json={"question": "Suresh Kumar", "user_id": phone})
-    assert res2.status_code == 200
-    assert "Thank you, Suresh Kumar!" in res2.json()["answer"]
-    assert "District and State" in res2.json()["answer"]
-
-    # Turn 3: User provides location
-    res3 = client.post("/query", json={"question": "Nashik, Maharashtra", "user_id": phone})
-    assert res3.status_code == 200
-    assert "Welcome to ASK KISAN, Suresh Kumar!" in res3.json()["answer"]
-    assert "Nashik, Maharashtra" in res3.json()["answer"]
-
-    # Turn 4: User is now completed and asks an agricultural question
     mock_client = MagicMock()
     mock_choice = MagicMock()
     mock_choice.message.content = "Onions in Nashik require well-drained soil."
@@ -184,11 +230,15 @@ def test_query_integration_with_user_onboarding(monkeypatch):
     mock_client.chat.completions.create.return_value.usage = MagicMock(total_tokens=150)
     monkeypatch.setattr(query, "get_groq_client", lambda: mock_client)
 
-    res4 = client.post("/query", json={"question": "When to sow onions?", "user_id": phone})
-    assert res4.status_code == 200
-    assert "Onions in Nashik" in res4.json()["answer"]
+    # First message from new user goes straight to agricultural advisory (no name/location prompt)
+    res = client.post("/query", json={"question": "When to sow onions?", "user_id": phone})
+    assert res.status_code == 200
+    assert "Onions in Nashik" in res.json()["answer"]
+    assert res.json()["sources"] != ["onboarding"]
 
-    # Verify token usage was recorded
+    # Verify user row was still created and token usage was recorded
+    user = user_service.get_or_create_user(phone)
+    assert user["user_id"] == phone
     has_quota, used, _ = token_service.check_daily_quota(phone, "Free")
     assert used == 150
 
@@ -330,5 +380,145 @@ def test_user_migration_from_phone_to_bsuid():
     assert len(history) == 2
     assert history[0]["content"] == "How to grow onions?"
     assert history[1]["content"] == "Use drip irrigation."
+
+
+def test_farmer_profile_context_includes_name_without_location(monkeypatch):
+    """Verify stored WhatsApp display name is passed to LLM even when location is None."""
+    monkeypatch.setattr(query, "LLM_PROVIDER", "groq")
+    monkeypatch.setattr(query, "GROQ_API_KEY", "mock_groq_key")
+    monkeypatch.setattr(query, "retrieve", lambda q: [])
+
+    phone = "919800112233"
+    user_service.get_or_create_user(phone, display_name="Ramesh Verma")
+
+    captured_messages = []
+    mock_client = MagicMock()
+    def fake_create(**kwargs):
+        captured_messages.append(kwargs["messages"])
+        resp = MagicMock()
+        choice = MagicMock()
+        choice.message.content = "Namaste Ramesh Verma, apply recommended dose of urea."
+        resp.choices = [choice]
+        resp.usage = MagicMock(total_tokens=40)
+        return resp
+    mock_client.chat.completions.create.side_effect = fake_create
+    monkeypatch.setattr(query, "get_groq_client", lambda: mock_client)
+
+    answer, sources = query.answer_question("What is PM-KISAN?", "auto", user_id=phone)
+    assert "Ramesh Verma" in answer
+    assert sources == ["general-advisory"]
+    sys_msg = captured_messages[0][0]["content"]
+    assert "FARMER PROFILE CONTEXT" in sys_msg
+    assert "Name: Ramesh Verma" in sys_msg
+    assert "Location:" not in sys_msg
+
+
+def test_contextual_location_two_turn_flow_and_persistence(monkeypatch):
+    """Verify location-dependent query asks location, saves pending question, stores location, and answers."""
+    monkeypatch.setattr(query, "LLM_PROVIDER", "groq")
+    monkeypatch.setattr(query, "GROQ_API_KEY", "mock_groq_key")
+
+    phone = "919800445566"
+    user_service.get_or_create_user(phone, display_name="Tenzing Lepcha")
+
+    # Turn 1: User asks location-dependent question while location is None
+    reply1, src1 = query.answer_question("What crops can I grow at my location?", "auto", user_id=phone)
+    assert src1 == ["location-request"]
+    assert "Tenzing Lepcha" in reply1
+    assert "Where are you located" in reply1
+
+    user_mid = user_service.get_or_create_user(phone)
+    assert user_mid["onboarding_step"] == "awaiting_location_for_query"
+    assert user_mid["pending_question"] == "What crops can I grow at my location?"
+    assert user_mid["location"] is None
+
+    # Turn 2: User provides location -> saved to DB and used to answer saved question
+    retrieved_queries = []
+    captured_messages = []
+    monkeypatch.setattr(query, "retrieve", lambda q: retrieved_queries.append(q) or [])
+
+    mock_client = MagicMock()
+    def fake_create(**kwargs):
+        captured_messages.append(kwargs["messages"])
+        resp = MagicMock()
+        choice = MagicMock()
+        choice.message.content = "Namaste Tenzing Lepcha, in Kalimpong you can grow large cardamom, ginger, and mandarin."
+        resp.choices = [choice]
+        resp.usage = MagicMock(total_tokens=90)
+        return resp
+    mock_client.chat.completions.create.side_effect = fake_create
+    monkeypatch.setattr(query, "get_groq_client", lambda: mock_client)
+
+    reply2, src2 = query.answer_question("Kalimpong, West Bengal.", "auto", user_id=phone)
+    assert src2 == ["general-advisory"]
+    assert "Kalimpong" in reply2
+    assert "Tenzing Lepcha" in reply2
+    assert retrieved_queries == ["What crops can I grow at my location? in Kalimpong, West Bengal"]
+
+    sys_msg = captured_messages[0][0]["content"]
+    assert "Name: Tenzing Lepcha" in sys_msg
+    assert "Location: Kalimpong, West Bengal" in sys_msg
+
+    # Verify DB persisted location and cleared pending_question
+    user_after = user_service.get_or_create_user(phone)
+    assert user_after["location"] == "Kalimpong, West Bengal"
+    assert user_after["onboarding_step"] == "completed"
+    assert user_after["pending_question"] is None
+
+    # Turn 3: Subsequent local question does NOT ask for location again
+    retrieved_queries.clear()
+    reply3, _ = query.answer_question("What is the weather forecast in my area?", "auto", user_id=phone)
+    assert "Kalimpong" in reply3
+    assert retrieved_queries == ["What is the weather forecast in my area? in Kalimpong, West Bengal"]
+
+
+def test_location_prompt_not_triggered_when_place_named_or_non_local(monkeypatch):
+    """Verify questions mentioning a place or general topics do not prompt for location."""
+    monkeypatch.setattr(query, "LLM_PROVIDER", "groq")
+    monkeypatch.setattr(query, "GROQ_API_KEY", "mock_groq_key")
+    monkeypatch.setattr(query, "retrieve", lambda q: [])
+
+    mock_client = MagicMock()
+    mock_choice = MagicMock()
+    mock_choice.message.content = "Direct answer."
+    mock_client.chat.completions.create.return_value.choices = [mock_choice]
+    mock_client.chat.completions.create.return_value.usage = MagicMock(total_tokens=20)
+    monkeypatch.setattr(query, "get_groq_client", lambda: mock_client)
+
+    phone = "919800778899"
+    _, src_named = query.answer_question("What crops can I grow in Kalimpong?", "auto", user_id=phone)
+    assert src_named == ["general-advisory"]
+
+    _, src_scheme = query.answer_question("What is PM-KISAN?", "auto", user_id=phone)
+    assert src_scheme == ["general-advisory"]
+
+
+def test_non_location_reply_does_not_corrupt_users_location(monkeypatch):
+    """If user ignores location prompt and asks a new question, do not store it as location."""
+    monkeypatch.setattr(query, "LLM_PROVIDER", "groq")
+    monkeypatch.setattr(query, "GROQ_API_KEY", "mock_groq_key")
+    monkeypatch.setattr(query, "retrieve", lambda q: [])
+
+    mock_client = MagicMock()
+    mock_choice = MagicMock()
+    mock_choice.message.content = "PM-KISAN gives Rs 6000 per year."
+    mock_client.chat.completions.create.return_value.choices = [mock_choice]
+    mock_client.chat.completions.create.return_value.usage = MagicMock(total_tokens=25)
+    monkeypatch.setattr(query, "get_groq_client", lambda: mock_client)
+
+    phone = "919800990011"
+    _, src1 = query.answer_question("What crops can I grow at my location?", "auto", user_id=phone)
+    assert src1 == ["location-request"]
+
+    # User asks another question instead of entering a place
+    ans2, src2 = query.answer_question("Tell me about PM-KISAN?", "auto", user_id=phone)
+    assert src2 == ["general-advisory"]
+    assert "PM-KISAN" in ans2
+
+    user_after = user_service.get_or_create_user(phone)
+    assert user_after["location"] is None
+    assert user_after["onboarding_step"] == "completed"
+    assert user_after["pending_question"] is None
+
 
 
