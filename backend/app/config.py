@@ -46,6 +46,9 @@ WHATSAPP_PHONE_NUMBER_ID = os.getenv("WHATSAPP_PHONE_NUMBER_ID")
 WHATSAPP_VERIFY_TOKEN = os.getenv("WHATSAPP_VERIFY_TOKEN")
 WHATSAPP_APP_SECRET = os.getenv("WHATSAPP_APP_SECRET")
 
+# Admin / Operational Endpoint Auth
+ADMIN_API_KEY = os.getenv("ADMIN_API_KEY")
+
 CORS_ORIGINS = [
 	origin.strip()
 	for origin in os.getenv(

@@ -11,7 +11,7 @@ import httpx
 from PIL import Image
 
 from app.config import GEMINI_API_KEY, GEMINI_MODEL
-from app.services.query import trigger_gemini_failover
+from app.services.query import normalize_whatsapp_formatting, trigger_gemini_failover
 
 logger = logging.getLogger(__name__)
 
@@ -63,11 +63,13 @@ def compress_crop_image(
         return image_bytes, "image/jpeg"
 
 
-async def transcribe_audio_with_gemini(audio_bytes: bytes, mime_type: str) -> str:
+async def transcribe_audio_with_gemini(audio_bytes: bytes, mime_type: str) -> tuple[str, int]:
     """
     Transcribe spoken Indian language voice notes to text using Google Gemini.
     
     Supports WhatsApp voice notes (audio/ogg, Opus) across Indic languages (Hindi, Marathi, Telugu, etc.).
+    Returns:
+        tuple[str, int]: (transcript_text, tokens_consumed)
     """
     if not GEMINI_API_KEY:
         raise RuntimeError("GEMINI_API_KEY is not configured; cannot transcribe audio.")
@@ -86,8 +88,11 @@ async def transcribe_audio_with_gemini(audio_bytes: bytes, mime_type: str) -> st
 
     gemini_url = (
         f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
-        f"?key={GEMINI_API_KEY}"
     )
+    headers = {
+        "x-goog-api-key": GEMINI_API_KEY,
+        "Content-Type": "application/json",
+    }
 
     payload = {
         "contents": [
@@ -111,7 +116,7 @@ async def transcribe_audio_with_gemini(audio_bytes: bytes, mime_type: str) -> st
 
     try:
         async with httpx.AsyncClient(timeout=GEMINI_TIMEOUT_SECONDS) as client:
-            resp = await client.post(gemini_url, json=payload)
+            resp = await client.post(gemini_url, json=payload, headers=headers)
             if resp.status_code == 429:
                 trigger_gemini_failover()
                 raise RuntimeError("Gemini rate limit exceeded during audio transcription.")
@@ -121,13 +126,16 @@ async def transcribe_audio_with_gemini(audio_bytes: bytes, mime_type: str) -> st
                 raise RuntimeError(f"Gemini API returned error {resp.status_code}: {resp.text}")
 
             data: dict[str, Any] = resp.json()
+            usage_tokens = int((data.get("usageMetadata") or {}).get("totalTokenCount") or 0)
             candidates = data.get("candidates", [])
             if not candidates:
-                return ""
+                return "", usage_tokens
 
             parts = candidates[0].get("content", {}).get("parts", [])
             transcript = "".join(part.get("text", "") for part in parts).strip()
-            return transcript
+            if transcript and usage_tokens == 0:
+                usage_tokens = 50
+            return transcript, usage_tokens
     except Exception as exc:
         if "429" in str(exc) or "rate limit" in str(exc).lower():
             trigger_gemini_failover()
@@ -169,20 +177,23 @@ async def diagnose_crop_image_with_gemini(
         f"{profile_note}"
         f"{farmer_note}\n\n"
         "Provide a clear, structured advisory in the following format:\n\n"
-        "🌱 **Crop & Plant Part Identified:** [Name the crop and affected part (leaf, fruit, stem, roots)]\n\n"
-        "🔍 **Visual Diagnosis:** [Name of pest, fungal/bacterial disease, nutrient deficiency, or stress]\n\n"
-        "⚠️ **Observed Symptoms:** [Concise description of the visual damage or lesions]\n\n"
-        "🌿 **Organic / Biological Remedies:** [Safe bio-controls, e.g. Neem oil (5ml/L), Trichoderma, Dashparni ark]\n\n"
-        "💊 **Chemical Treatment (if severe):** [Exact recommended chemical spray and safe dosage per liter of water]\n\n"
-        "🛡️ **Preventative Crop Care:** [Sanitation, proper spacing, drainage, or irrigation practices]\n\n"
+        "🌱 *Crop & Plant Part Identified:* [Name the crop and affected part (leaf, fruit, stem, roots)]\n\n"
+        "🔍 *Visual Diagnosis:* [Name of pest, fungal/bacterial disease, nutrient deficiency, or stress]\n\n"
+        "⚠️ *Observed Symptoms:* [Concise description of the visual damage or lesions]\n\n"
+        "🌿 *Organic / Biological Remedies:* [Safe bio-controls, e.g. Neem oil (5ml/L), Trichoderma, Dashparni ark]\n\n"
+        "💊 *Chemical Treatment (if severe):* [Exact recommended chemical spray and safe dosage per liter of water]\n\n"
+        "🛡️ *Preventative Crop Care:* [Sanitation, proper spacing, drainage, or irrigation practices]\n\n"
         "IMPORTANT: If the photo is not of a crop, plant, or agricultural field (e.g. a person, animal, vehicle, or document), "
         "politely inform the farmer that ASK KISAN specializes in crop health, and ask for a clear photo of the plant or affected leaves."
     )
 
     gemini_url = (
         f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
-        f"?key={GEMINI_API_KEY}"
     )
+    headers = {
+        "x-goog-api-key": GEMINI_API_KEY,
+        "Content-Type": "application/json",
+    }
 
     payload = {
         "contents": [
@@ -206,7 +217,7 @@ async def diagnose_crop_image_with_gemini(
 
     try:
         async with httpx.AsyncClient(timeout=GEMINI_TIMEOUT_SECONDS) as client:
-            resp = await client.post(gemini_url, json=payload)
+            resp = await client.post(gemini_url, json=payload, headers=headers)
             if resp.status_code == 429:
                 trigger_gemini_failover()
                 raise RuntimeError("Gemini rate limit exceeded during image diagnosis.")
@@ -221,7 +232,7 @@ async def diagnose_crop_image_with_gemini(
                 raise RuntimeError("Gemini returned an empty diagnosis.")
 
             parts = candidates[0].get("content", {}).get("parts", [])
-            advisory = "".join(part.get("text", "") for part in parts).strip()
+            advisory = normalize_whatsapp_formatting("".join(part.get("text", "") for part in parts).strip())
             tokens_used = data.get("usageMetadata", {}).get("totalTokenCount", 300)
             return advisory, tokens_used
     except Exception as exc:

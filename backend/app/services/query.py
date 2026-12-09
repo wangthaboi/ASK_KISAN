@@ -33,9 +33,11 @@ from app.services.token_service import (
     check_daily_quota,
     record_token_usage,
     get_quota_exceeded_message,
+    get_quota_unavailable_message,
 )
 from app.services.history_service import (
     get_recent_history,
+    parse_option_selection,
     save_chat_turn,
 )
 
@@ -54,19 +56,17 @@ GROUNDED ADVISORY GUIDELINES (When question is agricultural):
 - If the supplied sources DO NOT answer the farmer's question, or are about an entirely different crop or topic than what the farmer asked:
   1. DO NOT state "there is no information available in the sources" or refuse to answer.
   2. Instead, provide helpful, practical guidance based on sound agricultural best practices.
-  3. Start your response with:
-     "⚠️ General Advisory: No specific verified record was found in Ask Kisan's local database for this query. Here is general guidance based on agricultural best practices:"
-  4. Emphasize safety: advise the farmer to verify specific chemical or pesticide dosages with their local Krishi Vigyan Kendra (KVK) or the toll-free Kisan Call Center (1551).
+  3. Emphasize safety: advise the farmer to verify specific chemical or pesticide dosages and state-specific procedures by telling them to visit your nearest *Krishi Vigyan Kendra (KVK)* or calling the toll-free *Kisan Call Center at 1551*.
 - PERSONALIZATION: When the farmer's Name is provided in FARMER PROFILE CONTEXT, greet or address them naturally and respectfully by their name (e.g., "Namaste {Name}, ...") in your reply. When Location is provided, tailor crop, soil, climate, and scheme advice specifically to that region.
+- FORMATTING: Use single asterisks *text* for bold emphasis (never double asterisks **text** and never # Markdown headings).
 - Keep the response practical, concise, and in the language requested by the farmer when possible.
 
 FOLLOW-UP SUGGESTIONS:
-At the very end of your answer, proactively provide 2 to 3 concise, relevant follow-up questions
+At the very end of your answer, proactively provide exactly 2 concise, relevant follow-up questions
 or next steps that the farmer might want to explore next, formatted under the heading:
 💡 You can also ask:
 1. [Follow-up question 1]
 2. [Follow-up question 2]
-3. [Follow-up question 3]
 """.strip()
 
 
@@ -81,14 +81,13 @@ STRICT DOMAIN RESTRICTIONS:
 
 GENERAL ADVISORY GUIDELINES (When question is agricultural):
 - Since no verified document was found in Ask Kisan's local database for this specific query, provide helpful, practical guidance based on sound agricultural science.
-- Start your response with:
-  "⚠️ General Advisory: No specific verified record was found in Ask Kisan's local database for this query. Here is general guidance based on agricultural best practices:"
-- Emphasize safety: explicitly advise the farmer to verify specific chemical or pesticide dosages and state-specific scheme procedures with their local Krishi Vigyan Kendra (KVK) or the toll-free Kisan Call Center (1551).
+- Emphasize safety: explicitly advise the farmer to verify specific chemical or pesticide dosages and state-specific scheme procedures by telling them to visit your nearest *Krishi Vigyan Kendra (KVK)* or calling the toll-free *Kisan Call Center at 1551*.
 - PERSONALIZATION: When the farmer's Name is provided in FARMER PROFILE CONTEXT, greet or address them naturally and respectfully by their name (e.g., "Namaste {Name}, ...") in your reply. When Location is provided, tailor crop, soil, climate, and scheme advice specifically to that region.
+- FORMATTING: Use single asterisks *text* for bold emphasis (never double asterisks **text** and never # Markdown headings).
 - Keep the response concise, practical, and in the language requested by the farmer.
 
 FOLLOW-UP SUGGESTIONS:
-At the very end of your response, suggest 2 to 3 helpful follow-up questions formatted as:
+At the very end of your response, suggest exactly 2 helpful follow-up questions formatted as:
 💡 You can also ask:
 1. [Follow-up question 1]
 2. [Follow-up question 2]
@@ -124,6 +123,91 @@ def is_blatantly_out_of_scope(question: str) -> bool:
     """Fast regex-based filter to reject obvious code generation or non-agri requests."""
     q = question.lower().strip()
     return any(re.search(pattern, q, re.IGNORECASE) for pattern in NON_AGRICULTURAL_TRIGGERS)
+
+
+OUT_OF_RANGE_OPTION_CLARIFICATION = (
+    "Please reply with *1* or *2* to choose one of the suggested questions above, "
+    "or type your full farming question."
+)
+NO_SUGGESTIONS_CLARIFICATION = (
+    "Please type your full farming question (for example, about crops, pests, weather, "
+    "or government schemes) so I can help you."
+)
+
+
+def normalize_whatsapp_formatting(text: str) -> str:
+    """Normalize Markdown double-asterisks/headings/rules to clean single-asterisk bolding."""
+    if not text:
+        return text
+    cleaned = re.sub(r"(?m)^[ \t]*(?:\*{3,}|-{3,}|_{3,})[ \t]*$", "", text)
+    cleaned = re.sub(r"(?m)^#{1,6}\s+", "", cleaned)
+
+    def _replace_bold(match: re.Match[str]) -> str:
+        lines = [f"*{part.strip()}*" for part in match.group(1).splitlines() if part.strip()]
+        return "\n".join(lines)
+
+    cleaned = re.sub(r"\*{2,}(.+?)\*{2,}", _replace_bold, cleaned, flags=re.DOTALL)
+    cleaned = re.sub(r"__([^\n_]+?)__", lambda m: f"*{m.group(1).strip()}*", cleaned)
+    cleaned = cleaned.replace("**", "")
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
+def extract_followup_questions(assistant_text: str) -> list[str]:
+    """Extract up to 2 numbered follow-up questions from an assistant response."""
+    if not assistant_text:
+        return []
+
+    heading_match = re.search(
+        r"(?im)^\s*\*?\s*💡\s*\*?You can also ask\s*:?\*?\s*\n(.+)$",
+        assistant_text,
+        re.DOTALL,
+    )
+    section = heading_match.group(1) if heading_match else ""
+    if not section:
+        # Fallback: trailing numbered questions ending in '?'
+        lines = [line.strip() for line in assistant_text.strip().splitlines() if line.strip()]
+        trailing = []
+        for line in reversed(lines):
+            if re.match(r"^\d+[.)]\s+.+\?$", line):
+                trailing.append(line)
+            else:
+                break
+        section = "\n".join(reversed(trailing))
+
+    questions: list[str] = []
+    for line in section.splitlines():
+        item = re.match(r"^\s*\d+[.)]\s+(.+)$", line.strip())
+        if not item:
+            continue
+        q_text = item.group(1).strip().strip("*\"' ")
+        if q_text:
+            questions.append(q_text)
+        if len(questions) == 2:
+            break
+    return questions
+
+
+def resolve_followup_selection(question: str, history: list[dict]) -> tuple[str, str | None]:
+    """Resolve short option replies ('1', 'Option 1', 'two') against the latest assistant suggestions."""
+    idx = parse_option_selection(question)
+    if idx is None:
+        return question, None
+
+    for msg in reversed(history or []):
+        if msg.get("role") != "assistant":
+            continue
+        content = (msg.get("content") or "").strip()
+        if content == OUT_OF_RANGE_OPTION_CLARIFICATION:
+            continue
+        followups = extract_followup_questions(content)
+        if not followups:
+            break
+        if 1 <= idx <= len(followups):
+            return followups[idx - 1], None
+        return question, OUT_OF_RANGE_OPTION_CLARIFICATION
+
+    return question, NO_SUGGESTIONS_CLARIFICATION
 
 
 def source_references(results: list[RetrievedRecord]) -> list[str] | None:
@@ -401,8 +485,10 @@ def answer_question(
 
         # Check daily token quota
         user_type = user.get("user_type", "Free")
-        has_quota, _, daily_limit = check_daily_quota(effective_user_id, user_type)
+        has_quota, tokens_used_today, daily_limit = check_daily_quota(effective_user_id, user_type)
         if not has_quota:
+            if tokens_used_today < 0:
+                return get_quota_unavailable_message(user.get("name")), ["quota-unavailable"]
             quota_msg = get_quota_exceeded_message(user.get("name"), user_type, daily_limit)
             save_chat_turn(effective_user_id, "user", question, tokens=0)
             save_chat_turn(effective_user_id, "assistant", quota_msg, tokens=0)
@@ -426,6 +512,16 @@ def answer_question(
         # Fetch sliding window conversation history
         history_limit = get_user_tier_history_limit(user_type)
         history = get_recent_history(effective_user_id, limit=history_limit)
+
+    # Resolve option replies ('1', 'Option 1', 'One', 'two', etc.) before scope/location/RAG checks
+    resolved_question, option_error = resolve_followup_selection(effective_question, history)
+    if option_error:
+        if effective_user_id:
+            record_token_usage(effective_user_id, 0)
+            save_chat_turn(effective_user_id, "user", question, tokens=0)
+            save_chat_turn(effective_user_id, "assistant", option_error, tokens=0)
+        return option_error, ["followup-clarification"]
+    effective_question = resolved_question
 
     if is_blatantly_out_of_scope(effective_question):
         if effective_user_id:
@@ -491,6 +587,7 @@ def answer_question(
         {"role": "user", "content": user_content},
     ]
     answer, tokens_used, _ = execute_chat_completion(messages, temperature=0.2)
+    answer = normalize_whatsapp_formatting(answer)
 
     # Record tokens and conversation history
     if effective_user_id:

@@ -75,6 +75,7 @@ def test_new_user_bypasses_onboarding_and_records_history_and_usage(monkeypatch)
     """Verify new users can ask questions directly without name/location prompts."""
     monkeypatch.setattr(query, "LLM_PROVIDER", "groq")
     monkeypatch.setattr(query, "GROQ_API_KEY", "mock_groq_key")
+    monkeypatch.setattr(query, "retrieve", lambda q: [])
 
     mock_client = MagicMock()
     mock_choice = MagicMock()
@@ -217,9 +218,10 @@ def test_chat_history_prunes_beyond_tier_limit_plus_buffer():
 
 
 def test_query_integration_direct_question_without_onboarding(monkeypatch):
-    """Verify /query answers a new user's question directly and tracks tokens and history."""
+    """Verify public /query stays anonymous (ignores user_id) while internal calls track tokens and history."""
     monkeypatch.setattr(query, "LLM_PROVIDER", "groq")
     monkeypatch.setattr(query, "GROQ_API_KEY", "mock_groq_key")
+    monkeypatch.setattr(query, "retrieve", lambda q: [])
     phone = "919000111222"
 
     mock_client = MagicMock()
@@ -230,17 +232,68 @@ def test_query_integration_direct_question_without_onboarding(monkeypatch):
     mock_client.chat.completions.create.return_value.usage = MagicMock(total_tokens=150)
     monkeypatch.setattr(query, "get_groq_client", lambda: mock_client)
 
-    # First message from new user goes straight to agricultural advisory (no name/location prompt)
+    # 1. Public /query must ignore any spoofed user_id and run anonymously
     res = client.post("/query", json={"question": "When to sow onions?", "user_id": phone})
     assert res.status_code == 200
     assert "Onions in Nashik" in res.json()["answer"]
-    assert res.json()["sources"] != ["onboarding"]
 
-    # Verify user row was still created and token usage was recorded
+    from sqlalchemy import select
+    with db.engine.connect() as conn:
+        spoofed_row = conn.execute(
+            select(schema.users_table).where(schema.users_table.c.user_id == phone)
+        ).fetchone()
+        assert spoofed_row is None
+
+    # 2. Trusted internal call (e.g. from WhatsApp webhook) creates user and tracks tokens
+    ans, sources = query.answer_question("When to sow onions?", "en", user_id=phone)
+    assert "Onions in Nashik" in ans
+    assert sources != ["onboarding"]
+
     user = user_service.get_or_create_user(phone)
     assert user["user_id"] == phone
     has_quota, used, _ = token_service.check_daily_quota(phone, "Free")
+    assert has_quota is True
     assert used == 150
+
+
+def test_check_daily_quota_fails_closed_on_db_error(monkeypatch):
+    """Verify check_daily_quota fails closed (False, -1, limit) when DB is unreachable."""
+    broken_engine = MagicMock()
+    broken_engine.begin.side_effect = Exception("DB connection refused")
+    monkeypatch.setattr(token_service, "engine", broken_engine)
+
+    has_quota, used, limit = token_service.check_daily_quota("919000999888", "Free")
+    assert has_quota is False
+    assert used == -1
+    assert limit == 10000
+
+    # Ensure answer_question returns temporary quota error without calling LLM
+    monkeypatch.setattr(query, "GROQ_API_KEY", "mock_groq_key")
+    monkeypatch.setattr(query, "LLM_PROVIDER", "groq")
+    monkeypatch.setattr(query, "get_or_create_user", lambda *a, **kw: {"user_id": "919000999888", "user_type": "Free", "name": "Ravi"})
+    ans, sources = query.answer_question("How to irrigate wheat?", "en", user_id="919000999888")
+    assert sources == ["quota-unavailable"]
+    assert "temporarily unable to verify your daily usage quota" in ans
+
+
+def test_record_token_usage_atomic_upsert():
+    """Verify atomic upsert accumulates tokens and respects increment_request flag."""
+    from sqlalchemy import select
+    phone = "919555666777"
+    user_service.get_or_create_user(phone)
+
+    token_service.record_token_usage(phone, 75, increment_request=False)
+    token_service.record_token_usage(phone, 125, increment_request=True)
+    token_service.record_token_usage(phone, 50, increment_request=True)
+
+    with db.engine.connect() as conn:
+        row = conn.execute(
+            select(schema.daily_token_usage_table.c.tokens_used, schema.daily_token_usage_table.c.request_count)
+            .where(schema.daily_token_usage_table.c.user_id == phone)
+        ).fetchone()
+        assert row is not None
+        assert row[0] == 250
+        assert row[1] == 2
 
 
 def test_user_can_update_location():
@@ -290,6 +343,7 @@ def test_user_can_update_name_only_once_with_aadhar_requirement():
     req1 = user_service.handle_onboarding_turn(completed_user, "Please update my name")
     assert "name changes can only be performed once" in req1
     assert "Aadhaar card or equivalent government-issued document" in req1
+    assert "**" not in req1
 
     # Farmer submits official name
     updating_user = user_service.get_or_create_user(phone)
@@ -519,6 +573,57 @@ def test_non_location_reply_does_not_corrupt_users_location(monkeypatch):
     assert user_after["location"] is None
     assert user_after["onboarding_step"] == "completed"
     assert user_after["pending_question"] is None
+
+
+def test_whatsapp_option_reply_resolves_previous_followup_without_refusal(monkeypatch):
+    """Verify 'Option 1' / 'two' resolves the previous assistant suggestion before retrieval/LLM."""
+    monkeypatch.setattr(query, "LLM_PROVIDER", "groq")
+    monkeypatch.setattr(query, "GROQ_API_KEY", "mock_groq_key")
+
+    retrieved_queries = []
+    monkeypatch.setattr(query, "retrieve", lambda q: retrieved_queries.append(q) or [])
+
+    captured_prompts = []
+    mock_client = MagicMock()
+
+    def fake_create(**kwargs):
+        captured_prompts.append(kwargs["messages"][-1]["content"])
+        resp = MagicMock()
+        choice = MagicMock()
+        if len(captured_prompts) == 1:
+            choice.message.content = (
+                "Sow wheat in November.\n\n"
+                "💡 You can also ask:\n"
+                "1. What fertilizer dose is best for wheat?\n"
+                "2. How to control rust disease in wheat?"
+            )
+        else:
+            choice.message.content = "Apply recommended NPK dose based on soil test."
+        resp.choices = [choice]
+        resp.usage = MagicMock(total_tokens=40)
+        return resp
+
+    mock_client.chat.completions.create.side_effect = fake_create
+    monkeypatch.setattr(query, "get_groq_client", lambda: mock_client)
+
+    phone = "919800123456"
+    ans1, _ = query.answer_question("How to grow wheat?", "auto", user_id=phone)
+    assert "💡 You can also ask:" in ans1
+
+    retrieved_queries.clear()
+    ans2, src2 = query.answer_question("Option 1", "auto", user_id=phone)
+    assert src2 != ["out-of-scope"]
+    assert "Apply recommended NPK dose" in ans2
+    assert retrieved_queries == ["What fertilizer dose is best for wheat?"]
+    assert "What fertilizer dose is best for wheat?" in captured_prompts[-1]
+
+
+def test_option_reply_not_saved_as_location_when_awaiting_location():
+    """Option replies like 'One' or 'Option 1' must not be accepted as a farmer's location."""
+    assert user_service.is_valid_location_reply("One") is False
+    assert user_service.is_valid_location_reply("Option 1") is False
+    assert user_service.is_valid_location_reply("two") is False
+    assert user_service.is_valid_location_reply("Nashik, Maharashtra") is True
 
 
 

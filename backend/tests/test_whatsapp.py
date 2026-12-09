@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import pytest
 from unittest.mock import AsyncMock, patch
 from fastapi.testclient import TestClient
 
@@ -250,7 +251,32 @@ def test_whatsapp_image_message_triggers_graceful_fallback(monkeypatch):
     assert "Crop photo disease diagnosis is currently under development" in args[1]
 
 
+def _setup_isolated_sqlite(monkeypatch):
+    from sqlalchemy import create_engine
+    from sqlalchemy.pool import StaticPool
+    from app.database import db, schema
+    from app.services import user_service, token_service, history_service
+
+    test_engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+        echo=False,
+    )
+    monkeypatch.setattr(db, "engine", test_engine)
+    monkeypatch.setattr(schema, "engine", test_engine)
+    monkeypatch.setattr(user_service, "engine", test_engine)
+    monkeypatch.setattr(token_service, "engine", test_engine)
+    monkeypatch.setattr(history_service, "engine", test_engine)
+    schema.init_db(test_engine)
+    return test_engine
+
+
 def test_whatsapp_voice_message_processing_when_enabled(monkeypatch):
+    test_engine = _setup_isolated_sqlite(monkeypatch)
+    from sqlalchemy import select
+    from app.database import schema
+
     mock_send = AsyncMock()
     monkeypatch.setattr("app.api.whatsapp.send_whatsapp_message", mock_send)
     monkeypatch.setattr("app.api.whatsapp.is_voice_messaging_enabled", lambda: True)
@@ -258,7 +284,7 @@ def test_whatsapp_voice_message_processing_when_enabled(monkeypatch):
     mock_download = AsyncMock(return_value=(b"OGG_AUDIO", "audio/ogg; codecs=opus"))
     monkeypatch.setattr("app.api.whatsapp.download_whatsapp_media", mock_download)
 
-    mock_transcribe = AsyncMock(return_value="How to grow tomatoes?")
+    mock_transcribe = AsyncMock(return_value=("How to grow tomatoes?", 75))
     monkeypatch.setattr("app.api.whatsapp.transcribe_audio_with_gemini", mock_transcribe)
 
     monkeypatch.setattr(
@@ -301,8 +327,67 @@ def test_whatsapp_voice_message_processing_when_enabled(monkeypatch):
     assert "How to grow tomatoes?" in args[1]
     assert "Tomatoes need fertile soil." in args[1]
 
+    with test_engine.connect() as conn:
+        usage = conn.execute(
+            select(schema.daily_token_usage_table.c.tokens_used)
+            .where(schema.daily_token_usage_table.c.user_id == "919876543210")
+        ).scalar()
+        assert usage == 75
+
+
+def test_whatsapp_voice_message_blocked_before_download_when_quota_exceeded(monkeypatch):
+    _setup_isolated_sqlite(monkeypatch)
+    from app.services import user_service, token_service
+
+    phone = "919876500111"
+    user_service.get_or_create_user(phone)
+    token_service.record_token_usage(phone, 10000)
+
+    mock_send = AsyncMock()
+    monkeypatch.setattr("app.api.whatsapp.send_whatsapp_message", mock_send)
+    monkeypatch.setattr("app.api.whatsapp.is_voice_messaging_enabled", lambda: True)
+
+    mock_download = AsyncMock()
+    monkeypatch.setattr("app.api.whatsapp.download_whatsapp_media", mock_download)
+    mock_transcribe = AsyncMock()
+    monkeypatch.setattr("app.api.whatsapp.transcribe_audio_with_gemini", mock_transcribe)
+
+    payload = {
+        "object": "whatsapp_business_account",
+        "entry": [
+            {
+                "id": "123456789",
+                "changes": [
+                    {
+                        "value": {
+                            "messaging_product": "whatsapp",
+                            "messages": [
+                                {
+                                    "from": phone,
+                                    "id": "wamid.voice_blocked",
+                                    "timestamp": "1720000000",
+                                    "type": "audio",
+                                    "audio": {"id": "audio_blocked_123", "voice": True},
+                                }
+                            ],
+                        },
+                        "field": "messages",
+                    }
+                ],
+            }
+        ],
+    }
+
+    response = client.post("/whatsapp/webhook", json=payload)
+    assert response.status_code == 200
+    mock_download.assert_not_called()
+    mock_transcribe.assert_not_called()
+    mock_send.assert_called_once()
+    assert "daily limit of 10,000 tokens" in mock_send.call_args[0][1]
+
 
 def test_whatsapp_image_message_processing_when_enabled(monkeypatch):
+    _setup_isolated_sqlite(monkeypatch)
     mock_send = AsyncMock()
     monkeypatch.setattr("app.api.whatsapp.send_whatsapp_message", mock_send)
     monkeypatch.setattr("app.api.whatsapp.is_crop_image_diagnosis_enabled", lambda: True)
@@ -567,3 +652,38 @@ def test_whatsapp_text_webhook_populates_missing_display_name_without_overwritin
             select(schema.users_table).where(schema.users_table.c.user_id == "IN.BSUID_SITA")
         ).mappings().fetchone()
         assert row2["name"] == "Sita Devi"
+
+
+@pytest.mark.anyio
+async def test_send_whatsapp_message_normalizes_double_asterisks(monkeypatch):
+    from unittest.mock import MagicMock
+    import httpx
+    from app.api import whatsapp
+
+    monkeypatch.setattr(whatsapp, "WHATSAPP_TOKEN", "mock_token")
+    monkeypatch.setattr(whatsapp, "WHATSAPP_PHONE_NUMBER_ID", "123456")
+
+    captured = {}
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json=None, headers=None):
+            captured["json"] = json
+            return httpx.Response(200, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+
+    ok = await whatsapp.send_whatsapp_message("919876543210", "**Tip:** Visit *KVK*.")
+    assert ok is True
+    body = captured["json"]["text"]["body"]
+    assert "**" not in body
+    assert "*Tip:*" in body
+    assert "*KVK*" in body

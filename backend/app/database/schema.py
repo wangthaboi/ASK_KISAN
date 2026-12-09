@@ -71,6 +71,16 @@ chat_history_table = Table(
     Column("created_at", DateTime, server_default=func.now()),
 )
 
+web_chat_history_table = Table(
+    "web_chat_history",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("session_id", String(128), nullable=False, index=True),
+    Column("role", String(20), nullable=False),
+    Column("content", Text, nullable=False),
+    Column("created_at", DateTime, server_default=func.now()),
+)
+
 app_settings_table = Table(
     "app_settings",
     metadata,

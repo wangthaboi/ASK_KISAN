@@ -170,9 +170,26 @@ def sync_unindexed_records(conn) -> int:
     return new_records_count
 
 
+def _has_pgvector_column(conn) -> bool:
+    """Return True if PostgreSQL vector_embeddings has a native vector_384 column."""
+    if conn.dialect.name != "postgresql":
+        return False
+    row = conn.execute(
+        text("""
+            SELECT 1
+            FROM information_schema.columns
+            WHERE table_name = 'vector_embeddings'
+              AND column_name = 'vector_384'
+            LIMIT 1
+        """)
+    ).fetchone()
+    return row is not None
+
+
 def generate_missing_vectors(conn) -> int:
     """Find any rows in vector_embeddings without calculated vectors and embed them."""
     is_pg = conn.dialect.name == "postgresql"
+    write_pgvector = _has_pgvector_column(conn)
     vector_filter = (
         "vector IS NULL OR vector::text = '[]' OR vector::text = 'null'"
         if is_pg
@@ -193,17 +210,33 @@ def generate_missing_vectors(conn) -> int:
     logger.info(f"Computing embeddings for {len(rows)} new/unindexed records...")
     for idx, row in enumerate(rows, start=1):
         embedding = generate_embedding(row.content)
-        conn.execute(
-            text("""
-                UPDATE vector_embeddings
-                SET vector = :vector
-                WHERE id = :id
-            """),
-            {
-                "vector": json.dumps(embedding),
-                "id": row.id
-            }
-        )
+        vec_json = json.dumps(embedding)
+        if write_pgvector and len(embedding) == 384:
+            conn.execute(
+                text("""
+                    UPDATE vector_embeddings
+                    SET vector = :vector,
+                        vector_384 = CAST(:vec_literal AS vector)
+                    WHERE id = :id
+                """),
+                {
+                    "vector": vec_json,
+                    "vec_literal": vec_json,
+                    "id": row.id,
+                },
+            )
+        else:
+            conn.execute(
+                text("""
+                    UPDATE vector_embeddings
+                    SET vector = :vector
+                    WHERE id = :id
+                """),
+                {
+                    "vector": vec_json,
+                    "id": row.id,
+                },
+            )
     return len(rows)
 
 
@@ -212,10 +245,13 @@ def run_sync_pipeline() -> dict[str, int]:
     with engine.begin() as conn:
         synced = sync_unindexed_records(conn)
         generated = generate_missing_vectors(conn)
-        return {
-            "synced_records": synced,
-            "generated_vectors": generated
-        }
+    if synced > 0 or generated > 0:
+        from app.rag.retrieval import clear_retrieval_cache
+        clear_retrieval_cache()
+    return {
+        "synced_records": synced,
+        "generated_vectors": generated,
+    }
 
 
 async def auto_sync_embeddings_worker(interval_seconds: int = 300):

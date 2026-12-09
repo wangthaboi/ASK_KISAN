@@ -5,8 +5,10 @@
 | GET | `/` | Returns welcome message and running status. | Implemented |
 | GET | `/health` | Returns healthy/online status. | Implemented |
 | GET | `/version` | Returns API name and version `1.0.0`. | Implemented |
-| GET | `/tables` | Calls database helper to return `SHOW TABLES` results. | Implemented; database-dependent |
-| POST | `/query` | Validates an anonymous farmer question, retrieves grounded source material, and returns an AI answer with source identifiers. | Implemented; requires configured database and OpenAI credentials |
+| GET | `/tables` | Protected by `X-Admin-Key`; calls database helper to return table names. | Implemented; admin-authenticated |
+| POST | `/sync-embeddings` | Protected by `X-Admin-Key` and `5/minute` IP limit; syncs unindexed records to `vector_embeddings`. | Implemented; admin-authenticated |
+| POST | `/query` | Validates an anonymous farmer question, retrieves grounded source material, and returns an AI answer with source identifiers. | Implemented; anonymous only (`user_id` not accepted) |
+| GET / POST | `/whatsapp/webhook` | Verifies Meta webhook challenge and processes HMAC-verified WhatsApp text, voice, and crop image messages asynchronously using BSUID/phone identity. | Implemented |
 
 ## `POST /query`
 
@@ -24,7 +26,7 @@ Request:
 
 - `question` is required, trimmed, and limited to 1,000 characters.
 - `language` is optional and defaults to `en`.
-- `session_id` is optional and limited to 128 characters. It provides anonymous, client-managed continuity only; conversation history is not stored or used by the backend yet.
+- `session_id` is optional and limited to 128 characters. It enables anonymous, session-scoped follow-up option resolution (`"1"`, `"Option 1"`, `"One"`, `"two"`, etc.) against recent turns persisted in `web_chat_history` without creating user accounts or storing PII.
 
 Successful response:
 
@@ -32,7 +34,8 @@ Successful response:
 {
   "answer": "…",
   "sources": ["crop_production_guides:8"],
-  "session_id": "2fc0d539-1f2b-4e86-8f95-5c6876285dca"
+  "session_id": "2fc0d539-1f2b-4e86-8f95-5c6876285dca",
+  "follow_up_questions": ["Question 1?", "Question 2?"]
 }
 ```
 

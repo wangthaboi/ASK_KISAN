@@ -198,13 +198,72 @@ def test_run_sync_pipeline_end_to_end(mock_embedding_db, monkeypatch):
 
 
 def test_sync_embeddings_api_endpoint(mock_embedding_db, monkeypatch):
-    """Test the POST /sync-embeddings HTTP endpoint."""
+    """Test the POST /sync-embeddings HTTP endpoint enforces admin auth and hides internal errors."""
     dummy_vector = [0.5, 0.5, 0.5]
     monkeypatch.setattr(embedding_service, "generate_embedding", lambda text: dummy_vector)
+    monkeypatch.setattr("app.main.ADMIN_API_KEY", "test-admin-secret")
 
-    response = client.post("/sync-embeddings")
+    # Unauthorized request without X-Admin-Key must be rejected
+    unauth = client.post("/sync-embeddings")
+    assert unauth.status_code == 403
+
+    # Authorized request succeeds
+    response = client.post("/sync-embeddings", headers={"X-Admin-Key": "test-admin-secret"})
     assert response.status_code == 200
     data = response.json()
     assert data["status"] == "success"
     assert "synced_records" in data
     assert "generated_vectors" in data
+
+
+def test_admin_endpoints_fail_closed_and_hide_errors(monkeypatch):
+    """Verify /tables and /sync-embeddings reject unconfigured or invalid admin keys."""
+    monkeypatch.setattr("app.main.ADMIN_API_KEY", None)
+    assert client.get("/tables").status_code == 503
+    assert client.post("/sync-embeddings").status_code == 503
+
+    monkeypatch.setattr("app.main.ADMIN_API_KEY", "secret-key")
+    assert client.get("/tables", headers={"X-Admin-Key": "wrong"}).status_code == 403
+
+    monkeypatch.setattr("app.main.get_tables", lambda: ["crops", "users"])
+    ok_tables = client.get("/tables", headers={"X-Admin-Key": "secret-key"})
+    assert ok_tables.status_code == 200
+    assert ok_tables.json() == ["crops", "users"]
+
+    def broken_sync():
+        raise RuntimeError("sensitive internal db connection string")
+
+    monkeypatch.setattr("app.main.run_sync_pipeline", broken_sync)
+    err_resp = client.post("/sync-embeddings", headers={"X-Admin-Key": "secret-key"})
+    assert err_resp.status_code == 500
+    assert "sensitive internal" not in err_resp.json()["detail"]
+
+
+def test_retrieval_compact_cache_and_invalidation(mock_embedding_db, monkeypatch):
+    """Verify fallback retrieval caches float32 vectors in RAM and invalidates on sync."""
+    from app.rag import retrieval
+
+    monkeypatch.setattr(retrieval, "engine", mock_embedding_db)
+    monkeypatch.setattr(retrieval, "embed_query", lambda q: [1.0, 0.0, 0.0])
+    retrieval.clear_retrieval_cache()
+
+    with mock_embedding_db.begin() as conn:
+        conn.execute(text("""
+            INSERT INTO vector_embeddings (source_table, source_id, content, vector)
+            VALUES
+              ('crops', 1, 'Wheat guide', '[0.9, 0.1, 0.0]'),
+              ('crops', 2, 'Rice guide', '[0.1, 0.9, 0.0]');
+        """))
+
+    first = retrieval.retrieve("wheat", min_score=0.5)
+    assert len(first) == 1
+    assert first[0].source_id == 1
+    assert retrieval._VECTOR_INDEX_CACHE["entries"] is not None
+    assert len(retrieval._VECTOR_INDEX_CACHE["entries"]) == 2
+
+    # Invalidate cache and verify it reloads cleanly
+    retrieval.clear_retrieval_cache()
+    assert retrieval._VECTOR_INDEX_CACHE["entries"] is None
+    second = retrieval.retrieve("wheat", min_score=0.5)
+    assert len(second) == 1
+    assert second[0].content == "Wheat guide"

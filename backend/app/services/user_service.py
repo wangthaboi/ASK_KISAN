@@ -12,6 +12,7 @@ from app.database.schema import (
     chat_history_table,
     init_db,
 )
+from app.services.history_service import parse_option_selection
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +106,8 @@ def is_valid_location_reply(text: str) -> bool:
     if any(lowered.startswith(prefix) for prefix in QUESTION_STARTERS):
         return False
     if is_name_change_intent(cleaned) or is_location_change_intent(cleaned):
+        return False
+    if parse_option_selection(cleaned) is not None:
         return False
     if "http://" in lowered or "https://" in lowered:
         return False
@@ -463,8 +466,8 @@ def handle_onboarding_turn(user: dict, message_text: str) -> str | None:
             except Exception as exc:
                 logger.warning("Could not initiate name update step in DB for %s: %s", user_id, exc)
             return (
-                "You can update your name. Please note that **name changes can only be performed once**.\n\n"
-                "Please enter your full name exactly as it appears on your **Aadhaar card or equivalent government-issued document**:"
+                "You can update your name. Please note that *name changes can only be performed once*.\n\n"
+                "Please enter your full name exactly as it appears on your *Aadhaar card or equivalent government-issued document*:"
             )
 
         # Check if the user is asking to change their location

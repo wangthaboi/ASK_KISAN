@@ -29,7 +29,7 @@ def test_compress_crop_image_reduces_large_dimensions():
 
 @pytest.mark.anyio
 async def test_transcribe_audio_with_gemini(monkeypatch):
-    """Verify audio transcription formats and parses Gemini REST response."""
+    """Verify audio transcription uses x-goog-api-key header and returns transcript + tokens."""
     monkeypatch.setattr(multimodal_service, "GEMINI_API_KEY", "mock_key")
     monkeypatch.setattr(multimodal_service, "GEMINI_MODEL", "gemini-3.5-flash-lite")
 
@@ -42,16 +42,23 @@ async def test_transcribe_audio_with_gemini(monkeypatch):
                         "parts": [{"text": "टमाटर के पत्तों पर पीले धब्बे हैं, क्या करें?"}]
                     }
                 }
-            ]
+            ],
+            "usageMetadata": {
+                "totalTokenCount": 120
+            },
         },
         request=httpx.Request("POST", "https://generativelanguage.googleapis.com"),
     )
 
-    with patch("httpx.AsyncClient.post", return_value=mock_gemini_resp):
-        transcript = await multimodal_service.transcribe_audio_with_gemini(
+    with patch("httpx.AsyncClient.post", return_value=mock_gemini_resp) as mock_post:
+        transcript, tokens = await multimodal_service.transcribe_audio_with_gemini(
             b"FAKE_AUDIO", "audio/ogg; codecs=opus"
         )
         assert transcript == "टमाटर के पत्तों पर पीले धब्बे हैं, क्या करें?"
+        assert tokens == 120
+        called_url = mock_post.call_args.args[0]
+        assert "?key=" not in called_url
+        assert mock_post.call_args.kwargs["headers"]["x-goog-api-key"] == "mock_key"
 
 
 @pytest.mark.anyio
@@ -98,7 +105,12 @@ async def test_diagnose_crop_image_with_gemini(monkeypatch):
         )
         assert "Tomato" in advisory
         assert "Early Blight" in advisory
+        assert "**" not in advisory
+        assert "*Crop Identified:*" in advisory
         assert tokens == 680
+        called_url = mock_post.call_args.args[0]
+        assert "?key=" not in called_url
+        assert mock_post.call_args.kwargs["headers"]["x-goog-api-key"] == "mock_key"
         sent_prompt = mock_post.call_args.kwargs["json"]["contents"][0]["parts"][1]["text"]
         assert "Ramesh Farmer" in sent_prompt
         assert "Kalimpong, West Bengal" in sent_prompt

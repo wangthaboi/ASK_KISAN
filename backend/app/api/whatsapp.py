@@ -21,6 +21,7 @@ from app.services.query import (
     answer_question,
     is_crop_image_diagnosis_enabled,
     is_voice_messaging_enabled,
+    normalize_whatsapp_formatting,
 )
 from app.services.whatsapp_media import download_whatsapp_media
 from app.services.multimodal_service import (
@@ -28,7 +29,12 @@ from app.services.multimodal_service import (
     diagnose_crop_image_with_gemini,
 )
 from app.services.user_service import get_or_create_user
-from app.services.token_service import check_daily_quota, record_token_usage, get_quota_exceeded_message
+from app.services.token_service import (
+    check_daily_quota,
+    record_token_usage,
+    get_quota_exceeded_message,
+    get_quota_unavailable_message,
+)
 from app.services.history_service import save_chat_turn
 
 logger = logging.getLogger(__name__)
@@ -71,6 +77,7 @@ async def send_whatsapp_message(to_phone: str, message_text: str) -> bool:
         logger.error("WhatsApp credentials not configured; cannot send message.")
         return False
 
+    message_text = normalize_whatsapp_formatting(message_text)
     url = f"https://graph.facebook.com/v20.0/{WHATSAPP_PHONE_NUMBER_ID}/messages"
     headers = {
         "Authorization": f"Bearer {WHATSAPP_TOKEN}",
@@ -187,14 +194,27 @@ async def process_inbound_voice_message(
     """Download farmer voice note, transcribe with Gemini, and answer via RAG."""
     try:
         effective_user_id = user_id or reply_target
+        extra_kwargs = {"display_name": display_name} if display_name else {}
+        # Check quota before downloading media or invoking Gemini transcription
+        user = get_or_create_user(effective_user_id, phone_number=phone_number, **extra_kwargs)
+        user_type = user.get("user_type", "Free")
+        has_quota, tokens_used_today, daily_limit = check_daily_quota(effective_user_id, user_type)
+        if not has_quota:
+            quota_msg = (
+                get_quota_unavailable_message(user.get("name"))
+                if tokens_used_today < 0
+                else get_quota_exceeded_message(user.get("name"), user_type, daily_limit)
+            )
+            await send_whatsapp_message(reply_target, quota_msg)
+            return
+
         # 1. Download audio file from Meta
         audio_bytes, mime_type = await download_whatsapp_media(media_id)
 
         # 2. Transcribe voice question with Gemini
-        transcript = await transcribe_audio_with_gemini(audio_bytes, mime_type)
+        transcript, transcription_tokens = await transcribe_audio_with_gemini(audio_bytes, mime_type)
         if not transcript or len(transcript.strip()) < 2:
-            if display_name:
-                get_or_create_user(effective_user_id, phone_number=phone_number, display_name=display_name)
+            record_token_usage(effective_user_id, transcription_tokens, increment_request=True)
             clarify_msg = (
                 "Namaste! 🙏 I received your voice recording, but the audio was unclear or silent.\n\n"
                 "Please hold the microphone closer and speak clearly, or send your question as a text message!"
@@ -202,8 +222,11 @@ async def process_inbound_voice_message(
             await send_whatsapp_message(reply_target, clarify_msg)
             return
 
+        # Record transcription token cost (request_count is incremented by answer_question below)
+        if transcription_tokens > 0:
+            record_token_usage(effective_user_id, transcription_tokens, increment_request=False)
+
         # 3. Process transcribed query through RAG engine (records quotas and chat memory)
-        extra_kwargs = {"display_name": display_name} if display_name else {}
         answer, _ = answer_question(
             transcript,
             language="auto",
@@ -241,9 +264,13 @@ async def process_inbound_image_message(
         extra_kwargs = {"display_name": display_name} if display_name else {}
         user = get_or_create_user(effective_user_id, phone_number=phone_number, **extra_kwargs)
         user_type = user.get("user_type", "Free")
-        has_quota, _, daily_limit = check_daily_quota(effective_user_id, user_type)
+        has_quota, tokens_used_today, daily_limit = check_daily_quota(effective_user_id, user_type)
         if not has_quota:
-            quota_msg = get_quota_exceeded_message(user.get("name"), user_type, daily_limit)
+            quota_msg = (
+                get_quota_unavailable_message(user.get("name"))
+                if tokens_used_today < 0
+                else get_quota_exceeded_message(user.get("name"), user_type, daily_limit)
+            )
             await send_whatsapp_message(reply_target, quota_msg)
             return
 

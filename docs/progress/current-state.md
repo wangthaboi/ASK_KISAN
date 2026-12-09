@@ -3,7 +3,7 @@
 ## Implemented
 
 - Python FastAPI service with root, health, version, and database table-listing endpoints.
-- Public `POST /query` endpoint with bounded anonymous request validation, source identifiers, and SlowAPI rate limiting.
+- Public `POST /query` endpoint with bounded anonymous request validation, source identifiers, `session_id`-scoped follow-up option resolution (`web_chat_history`), and SlowAPI rate limiting.
 - MySQL connection construction from `.env` through SQLAlchemy.
 - Terminal OpenAI chat script and embedding-generation script.
 - Embedding script logic that expects `vector_embeddings` fields `id`, `content`, and `vector`.

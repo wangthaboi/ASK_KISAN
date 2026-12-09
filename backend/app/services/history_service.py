@@ -3,14 +3,58 @@
 from __future__ import annotations
 
 import logging
+import re
 from sqlalchemy import delete, select
 from app.database.db import engine
-from app.database.schema import chat_history_table, user_tiers_table, users_table
+from app.database.schema import chat_history_table, user_tiers_table, users_table, web_chat_history_table
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_HISTORY_LIMIT = 6
 HISTORY_PRUNE_BUFFER = 5
+WEB_HISTORY_KEEP_LIMIT = 12
+WEB_FALLBACK_MAX_SESSIONS = 500
+
+_WEB_HISTORY_FALLBACK: dict[str, list[dict]] = {}
+
+_OPTION_WORD_MAP = {
+    "1": 1, "one": 1, "first": 1, "1st": 1, "पहला": 1, "पहली": 1, "एक": 1, "१": 1,
+    "2": 2, "two": 2, "second": 2, "2nd": 2, "दूसरा": 2, "दूसरी": 2, "दो": 2, "२": 2,
+    "3": 3, "three": 3, "third": 3, "3rd": 3, "तीसरा": 3, "तीन": 3, "३": 3,
+    "4": 4, "four": 4, "fourth": 4, "4th": 4, "४": 4,
+    "5": 5, "five": 5, "fifth": 5, "5th": 5, "५": 5,
+}
+
+
+def parse_option_selection(text: str) -> int | None:
+    """Parse short option-selection replies like '1', 'Option 1', 'One', 'two', 'first'."""
+    if not text:
+        return None
+    cleaned = re.sub(r"[\s\"'`.,!?:;()]+", " ", text.strip().lower()).strip()
+    if not cleaned:
+        return None
+    if cleaned in _OPTION_WORD_MAP:
+        return _OPTION_WORD_MAP[cleaned]
+
+    num_match = re.fullmatch(
+        r"(?:option|opt|question|ques|q|number|no|num|choice|विकल्प|सवाल|प्रश्न)\s*#?\s*([1-9])",
+        cleaned,
+    )
+    if num_match:
+        return int(num_match.group(1))
+
+    hash_match = re.fullmatch(r"#\s*([1-9])", text.strip())
+    if hash_match:
+        return int(hash_match.group(1))
+
+    word_match = re.fullmatch(
+        r"(?:(?:option|opt|question|ques|q|choice|the)\s+)?(one|two|three|four|five|first|second|third|fourth|fifth)(?:\s+(?:one|option|question))?",
+        cleaned,
+    )
+    if word_match:
+        return _OPTION_WORD_MAP[word_match.group(1)]
+
+    return None
 
 
 def get_recent_history(user_id: str, limit: int = 6) -> list[dict]:
@@ -83,3 +127,68 @@ def save_chat_turn(user_id: str, role: str, content: str, tokens: int = 0) -> No
                 )
     except Exception as exc:
         logger.warning("Database error saving chat turn for user %s: %s", user_id, exc)
+
+
+def get_web_session_history(session_id: str, limit: int = DEFAULT_HISTORY_LIMIT) -> list[dict]:
+    """Retrieve recent anonymous web session history in chronological order."""
+    session_id = str(session_id).strip()
+    if not session_id:
+        return []
+
+    try:
+        with engine.begin() as conn:
+            rows = conn.execute(
+                select(web_chat_history_table.c.role, web_chat_history_table.c.content)
+                .where(web_chat_history_table.c.session_id == session_id)
+                .order_by(web_chat_history_table.c.id.desc())
+                .limit(limit)
+            ).fetchall()
+            return [{"role": r[0], "content": r[1]} for r in reversed(rows)]
+    except Exception as exc:
+        logger.warning("Database error reading web session history for %s: %s", session_id, exc)
+        return list(_WEB_HISTORY_FALLBACK.get(session_id, []))[-limit:]
+
+
+def save_web_session_turn(session_id: str, role: str, content: str) -> None:
+    """Persist an anonymous web session turn and prune older rows beyond WEB_HISTORY_KEEP_LIMIT."""
+    session_id = str(session_id).strip()
+    if not session_id:
+        return
+
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                web_chat_history_table.insert().values(
+                    session_id=session_id,
+                    role=role,
+                    content=content,
+                )
+            )
+            if role != "assistant":
+                return
+
+            keep_ids = [
+                row[0]
+                for row in conn.execute(
+                    select(web_chat_history_table.c.id)
+                    .where(web_chat_history_table.c.session_id == session_id)
+                    .order_by(web_chat_history_table.c.id.desc())
+                    .limit(WEB_HISTORY_KEEP_LIMIT)
+                ).fetchall()
+            ]
+            if len(keep_ids) == WEB_HISTORY_KEEP_LIMIT:
+                conn.execute(
+                    delete(web_chat_history_table).where(
+                        (web_chat_history_table.c.session_id == session_id)
+                        & (web_chat_history_table.c.id.not_in(keep_ids))
+                    )
+                )
+    except Exception as exc:
+        logger.warning("Database error saving web session turn for %s: %s", session_id, exc)
+        if session_id not in _WEB_HISTORY_FALLBACK and len(_WEB_HISTORY_FALLBACK) >= WEB_FALLBACK_MAX_SESSIONS:
+            oldest_key = next(iter(_WEB_HISTORY_FALLBACK))
+            _WEB_HISTORY_FALLBACK.pop(oldest_key, None)
+        history = _WEB_HISTORY_FALLBACK.setdefault(session_id, [])
+        history.append({"role": role, "content": content})
+        if len(history) > WEB_HISTORY_KEEP_LIMIT:
+            _WEB_HISTORY_FALLBACK[session_id] = history[-WEB_HISTORY_KEEP_LIMIT:]
