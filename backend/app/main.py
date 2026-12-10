@@ -17,6 +17,7 @@ from app.api.whatsapp import router as whatsapp_router
 from app.config import ADMIN_API_KEY, CORS_ORIGINS
 from app.database.test_db import get_tables
 from app.services.embedding_service import auto_sync_embeddings_worker, run_sync_pipeline
+from app.services.crypto_service import ensure_encryption_ready
 from app.services.history_service import get_web_session_history, save_web_session_turn
 from app.services.query import (
     answer_question,
@@ -34,6 +35,10 @@ async def lifespan(app: FastAPI):
         init_db()
     except Exception as exc:
         logger.warning("Database init_db on startup encountered an issue: %s", exc)
+    try:
+        ensure_encryption_ready()
+    except Exception as exc:
+        logger.error("Chat encryption configuration error on startup: %s", exc)
     sync_task = asyncio.create_task(auto_sync_embeddings_worker())
     yield
     sync_task.cancel()
@@ -132,32 +137,30 @@ async def sync_embeddings(request: Request):
 async def query(request: Request, payload: QueryRequest) -> QueryResponse:
     """Answer an anonymous farmer question using retrieved source content."""
     session_id = (payload.session_id or "").strip() or str(uuid4())
-    web_history = get_web_session_history(session_id)
-    resolved_question, option_error = resolve_followup_selection(payload.question, web_history)
-    if option_error:
-        save_web_session_turn(session_id, "user", payload.question)
-        save_web_session_turn(session_id, "assistant", option_error)
-        return QueryResponse(
-            answer=option_error,
-            sources=["followup-clarification"],
-            session_id=session_id,
-        )
-
     try:
+        ensure_encryption_ready()
+        web_history = get_web_session_history(session_id)
+        resolved_question, option_error = resolve_followup_selection(payload.question, web_history)
+        if option_error:
+            save_web_session_turn(session_id, "user", payload.question)
+            save_web_session_turn(session_id, "assistant", option_error)
+            return QueryResponse(
+                answer=option_error,
+                sources=["followup-clarification"],
+                session_id=session_id,
+            )
+
         answer, sources = answer_question(resolved_question, payload.language)
+        answer = normalize_whatsapp_formatting(answer)
+        save_web_session_turn(session_id, "user", payload.question)
+        save_web_session_turn(session_id, "assistant", answer)
     except Exception as error:
         logger.exception("Error processing /query request: %s", error)
         # Configuration and upstream/database failures must not leak to public clients.
         raise HTTPException(
             status_code=503,
             detail="Ask Kisan is temporarily unable to answer questions. Please try again shortly.",
-
-            # detail=f"Ask Kisan error: {error}",
         ) from error
-
-    answer = normalize_whatsapp_formatting(answer)
-    save_web_session_turn(session_id, "user", payload.question)
-    save_web_session_turn(session_id, "assistant", answer)
 
     return QueryResponse(
         answer=answer,

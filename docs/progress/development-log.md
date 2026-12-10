@@ -86,3 +86,52 @@ Transition ASK KISAN chat completions and general advisory fallover to Google Ge
 ### Status
 
 Implemented and verified. 51 unit and integration tests passing.
+
+## 2026-12-09 — Application-layer chat history encryption
+
+### Objective
+
+Encrypt stored farmer chat turns (`chat_history.content`, `web_chat_history.content`) and temporary `users.pending_question` values before database persistence while keeping LLM context assembly, follow-up option resolution, BSUID migration, and pruning workflows intact.
+
+### Changes Made
+
+- Added `backend/app/services/crypto_service.py` (`MultiFernet` with `enc:v1:` prefix, comma-separated key-rotation support via `CHAT_ENCRYPTION_KEY`, legacy plaintext pass-through, graceful skipping of undecryptable payloads, and `CHAT_ENCRYPTION_REQUIRED` fail-closed guard).
+- Updated `backend/app/config.py`, `backend/requirements.txt` (`cryptography>=50.0.2`), and `render.yaml`.
+- Integrated `encrypt_text` / `decrypt_text` into `backend/app/services/history_service.py` (`save_chat_turn`, `get_recent_history`, `save_web_session_turn`, `get_web_session_history`) and `backend/app/services/user_service.py` (`set_pending_location_question`, `get_or_create_user`).
+- Added unit and integration tests in `backend/tests/test_crypto_and_history.py` and updated living docs in `docs/security/`, `docs/database/schema.md`, and `docs/progress/`.
+
+### Status
+
+Implemented and verified. 130 backend tests passing (`cd backend && venv/bin/python -m pytest tests/ -v`).
+
+## 2026-12-10 — WhatsApp interactive reply buttons for follow-up options
+
+### Objective
+
+Send tappable WhatsApp Reply Buttons (`Option 1`, `Option 2`) with follow-up suggestions and handle inbound `interactive` tap callbacks seamlessly through the existing option-resolution flow.
+
+### Changes Made
+
+- Updated `backend/app/api/whatsapp.py`: added `split_followup_section`, `build_text_payload`, `build_interactive_button_payload`, `_post_whatsapp_payload`, and `extract_interactive_reply_text`; updated `send_whatsapp_message` to attach Reply Buttons (splitting `> 1024`-char replies into sequential `text` + `interactive` messages and falling back to plain text on error); updated `receive_webhook` to route `msg_type == "interactive"` (`button_reply` / `list_reply`) into `process_inbound_message`.
+- Added 11 unit and end-to-end tests in `backend/tests/test_whatsapp.py` covering single interactive replies, `> 1024`-char splitting, option-preserving compaction, split failure/fallback branches, interactive send error fallback, voice advisories, inbound `interactive` button/list webhook taps, empty interactive payloads, and end-to-end `"Option 1"` tap resolution.
+- Updated `docs/api/endpoints.md`, `docs/progress/current-state.md`, `docs/progress/change-log.md`, and `docs/progress/development-log.md`.
+
+### Status
+
+Implemented and verified. 141 backend tests passing (`cd backend && venv/bin/python -m pytest tests/ -v`).
+
+## 2026-12-10 — Contextual location nudges, actionable scheme triggers, and graceful decline flow
+
+### Objective
+
+Trigger location capture for actionable/eligibility/subsidy/listing scheme queries (without triggering on generic `"What is PM-KISAN?"` definitions), subtly guide `💡 You can also ask:` follow-ups when `users.location` is `NULL` for WhatsApp users, and answer saved pending questions with a helpful accuracy note when a farmer declines to share location.
+
+### Changes Made
+
+- Updated `backend/app/services/user_service.py`: added `SCHEME_ENTITY_PATTERN`, `SCHEME_ACTION_PATTERN`, `_has_named_place`, `is_location_declined`, Hindi/transliterated local & scheme patterns, refusal guard in `is_valid_location_reply`, and refusal handling in `handle_location_update_turn`.
+- Updated `backend/app/services/query.py`: added `LOCATION_DECLINE_NOTE`, subtle `LOCATION FOLLOW-UP NUDGE` in `build_user_context` (only for identified users missing `location` who did not just decline), and `awaiting_location_for_query` decline handling answering `saved_pending` with the accuracy note without overwriting `users.location`.
+- Added 5 unit and integration tests in `backend/tests/test_users_and_history.py` and updated living docs in `docs/progress/`.
+
+### Status
+
+Implemented and verified. 146 backend tests passing (`cd backend && venv/bin/python -m pytest tests/ -v`).

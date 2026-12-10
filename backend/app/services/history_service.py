@@ -7,6 +7,7 @@ import re
 from sqlalchemy import delete, select
 from app.database.db import engine
 from app.database.schema import chat_history_table, user_tiers_table, users_table, web_chat_history_table
+from app.services.crypto_service import decrypt_text, encrypt_text
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +58,20 @@ def parse_option_selection(text: str) -> int | None:
     return None
 
 
+def _decode_history_rows(rows, reverse: bool = True) -> list[dict]:
+    """Decrypt stored history rows and skip any entries that cannot be decrypted."""
+    ordered = reversed(rows) if reverse else rows
+    decoded: list[dict] = []
+    for row in ordered:
+        role = row["role"] if isinstance(row, dict) else row[0]
+        raw_content = row["content"] if isinstance(row, dict) else row[1]
+        plaintext = decrypt_text(raw_content)
+        if plaintext is None:
+            continue
+        decoded.append({"role": role, "content": plaintext})
+    return decoded
+
+
 def get_recent_history(user_id: str, limit: int = 6) -> list[dict]:
     """Retrieve recent conversation history formatted for Groq/OpenAI in chronological order."""
     user_id = str(user_id).strip()
@@ -70,16 +85,16 @@ def get_recent_history(user_id: str, limit: int = 6) -> list[dict]:
                 .limit(limit)
             ).fetchall()
 
-            # Reverse to chronological order (oldest to newest)
-            return [{"role": r[0], "content": r[1]} for r in reversed(rows)]
+            return _decode_history_rows(rows, reverse=True)
     except Exception as exc:
         logger.warning("Database error reading history for user %s: %s", user_id, exc)
         return []
 
 
 def save_chat_turn(user_id: str, role: str, content: str, tokens: int = 0) -> None:
-    """Store a chat turn and prune oldest question+answer pairs beyond (max_history + 5) * 2."""
+    """Store an encrypted chat turn and prune oldest question+answer pairs beyond (max_history + 5) * 2."""
     user_id = str(user_id).strip()
+    stored_content = encrypt_text(content)
 
     try:
         with engine.begin() as conn:
@@ -87,7 +102,7 @@ def save_chat_turn(user_id: str, role: str, content: str, tokens: int = 0) -> No
                 chat_history_table.insert().values(
                     user_id=user_id,
                     role=role,
-                    content=content,
+                    content=stored_content,
                     tokens=tokens,
                 )
             )
@@ -143,17 +158,19 @@ def get_web_session_history(session_id: str, limit: int = DEFAULT_HISTORY_LIMIT)
                 .order_by(web_chat_history_table.c.id.desc())
                 .limit(limit)
             ).fetchall()
-            return [{"role": r[0], "content": r[1]} for r in reversed(rows)]
+            return _decode_history_rows(rows, reverse=True)
     except Exception as exc:
         logger.warning("Database error reading web session history for %s: %s", session_id, exc)
-        return list(_WEB_HISTORY_FALLBACK.get(session_id, []))[-limit:]
+        return _decode_history_rows(list(_WEB_HISTORY_FALLBACK.get(session_id, []))[-limit:], reverse=False)
 
 
 def save_web_session_turn(session_id: str, role: str, content: str) -> None:
-    """Persist an anonymous web session turn and prune older rows beyond WEB_HISTORY_KEEP_LIMIT."""
+    """Persist an encrypted anonymous web session turn and prune older rows beyond WEB_HISTORY_KEEP_LIMIT."""
     session_id = str(session_id).strip()
     if not session_id:
         return
+
+    stored_content = encrypt_text(content)
 
     try:
         with engine.begin() as conn:
@@ -161,7 +178,7 @@ def save_web_session_turn(session_id: str, role: str, content: str) -> None:
                 web_chat_history_table.insert().values(
                     session_id=session_id,
                     role=role,
-                    content=content,
+                    content=stored_content,
                 )
             )
             if role != "assistant":
@@ -189,6 +206,6 @@ def save_web_session_turn(session_id: str, role: str, content: str) -> None:
             oldest_key = next(iter(_WEB_HISTORY_FALLBACK))
             _WEB_HISTORY_FALLBACK.pop(oldest_key, None)
         history = _WEB_HISTORY_FALLBACK.setdefault(session_id, [])
-        history.append({"role": role, "content": content})
+        history.append({"role": role, "content": stored_content})
         if len(history) > WEB_HISTORY_KEEP_LIMIT:
             _WEB_HISTORY_FALLBACK[session_id] = history[-WEB_HISTORY_KEEP_LIMIT:]

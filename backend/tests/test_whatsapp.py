@@ -687,3 +687,529 @@ async def test_send_whatsapp_message_normalizes_double_asterisks(monkeypatch):
     assert "**" not in body
     assert "*Tip:*" in body
     assert "*KVK*" in body
+
+
+@pytest.mark.anyio
+async def test_send_whatsapp_message_uses_reply_buttons_when_under_1024(monkeypatch):
+    import httpx
+    from app.api import whatsapp
+
+    monkeypatch.setattr(whatsapp, "WHATSAPP_TOKEN", "mock_token")
+    monkeypatch.setattr(whatsapp, "WHATSAPP_PHONE_NUMBER_ID", "123456")
+
+    sent_payloads = []
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json=None, headers=None):
+            sent_payloads.append(json)
+            return httpx.Response(200, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+
+    msg = (
+        "Sow wheat in early November.\n\n"
+        "💡 You can also ask:\n"
+        "1. Which fertilizer should I apply?\n"
+        "2. How often should I irrigate?"
+    )
+    ok = await whatsapp.send_whatsapp_message("919876543210", msg)
+    assert ok is True
+    assert len(sent_payloads) == 1
+    payload = sent_payloads[0]
+    assert payload["type"] == "interactive"
+    assert payload["interactive"]["type"] == "button"
+    assert len(payload["interactive"]["body"]["text"]) <= 1024
+    buttons = payload["interactive"]["action"]["buttons"]
+    assert buttons == [
+        {"type": "reply", "reply": {"id": "1", "title": "Option 1"}},
+        {"type": "reply", "reply": {"id": "2", "title": "Option 2"}},
+    ]
+
+
+@pytest.mark.anyio
+async def test_send_whatsapp_message_splits_when_over_1024_chars(monkeypatch):
+    import httpx
+    from app.api import whatsapp
+
+    monkeypatch.setattr(whatsapp, "WHATSAPP_TOKEN", "mock_token")
+    monkeypatch.setattr(whatsapp, "WHATSAPP_PHONE_NUMBER_ID", "123456")
+
+    sent_payloads = []
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json=None, headers=None):
+            sent_payloads.append(json)
+            return httpx.Response(200, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+
+    long_advisory = "Apply balanced NPK fertilizer and monitor leaves carefully. " * 22
+    msg = (
+        f"{long_advisory}\n\n"
+        "💡 You can also ask:\n"
+        "1. What is the urea dosage per acre?\n"
+        "2. When should I apply the second dose?"
+    )
+    assert len(msg) > 1024
+
+    ok = await whatsapp.send_whatsapp_message("919876543210", msg)
+    assert ok is True
+    assert len(sent_payloads) == 2
+    assert sent_payloads[0]["type"] == "text"
+    assert "Apply balanced NPK" in sent_payloads[0]["text"]["body"]
+    assert "You can also ask" not in sent_payloads[0]["text"]["body"]
+    assert sent_payloads[1]["type"] == "interactive"
+    assert len(sent_payloads[1]["interactive"]["body"]["text"]) <= 1024
+    assert [b["reply"]["title"] for b in sent_payloads[1]["interactive"]["action"]["buttons"]] == [
+        "Option 1",
+        "Option 2",
+    ]
+
+
+@pytest.mark.anyio
+async def test_send_whatsapp_message_falls_back_to_text_when_interactive_rejected(monkeypatch):
+    import httpx
+    from app.api import whatsapp
+
+    monkeypatch.setattr(whatsapp, "WHATSAPP_TOKEN", "mock_token")
+    monkeypatch.setattr(whatsapp, "WHATSAPP_PHONE_NUMBER_ID", "123456")
+
+    sent_payloads = []
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json=None, headers=None):
+            sent_payloads.append(json)
+            if json.get("type") == "interactive":
+                return httpx.Response(400, text="Bad interactive payload", request=httpx.Request("POST", url))
+            return httpx.Response(200, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+
+    msg = (
+        "Use neem oil spray.\n\n"
+        "💡 You can also ask:\n"
+        "1. How much neem oil per liter?\n"
+        "2. What time of day should I spray?"
+    )
+    ok = await whatsapp.send_whatsapp_message("919876543210", msg)
+    assert ok is True
+    assert [p["type"] for p in sent_payloads] == ["interactive", "text"]
+    assert "Use neem oil spray." in sent_payloads[1]["text"]["body"]
+
+
+@pytest.mark.anyio
+async def test_send_whatsapp_message_voice_advisory_includes_buttons_and_bounds_followup(monkeypatch):
+    import httpx
+    from app.api import whatsapp
+
+    monkeypatch.setattr(whatsapp, "WHATSAPP_TOKEN", "mock_token")
+    monkeypatch.setattr(whatsapp, "WHATSAPP_PHONE_NUMBER_ID", "123456")
+
+    sent_payloads = []
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json=None, headers=None):
+            sent_payloads.append(json)
+            return httpx.Response(200, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+
+    long_q = "How do I treat leaf spot? " * 45
+    voice_msg = (
+        '🎙️ *Voice Question Heard:*\n"Wheat leaves are yellowing"\n\n'
+        "🌾 *ASK KISAN Advisory:*\nCheck nitrogen levels.\n\n"
+        f"💡 You can also ask:\n1. {long_q}\n2. When should I irrigate?"
+    )
+    assert len(voice_msg.split("💡 You can also ask:")[1]) > 1024
+    ok = await whatsapp.send_whatsapp_message("919876543210", voice_msg)
+    assert ok is True
+    assert [p["type"] for p in sent_payloads] == ["text", "interactive"]
+    interactive_body = sent_payloads[1]["interactive"]["body"]["text"]
+    assert len(interactive_body) <= 1024
+    assert "1. How do I treat leaf spot?" in interactive_body
+    assert "2. When should I irrigate?" in interactive_body
+
+
+@pytest.mark.anyio
+async def test_send_whatsapp_message_split_stops_if_main_body_fails(monkeypatch):
+    import httpx
+    from app.api import whatsapp
+
+    monkeypatch.setattr(whatsapp, "WHATSAPP_TOKEN", "mock_token")
+    monkeypatch.setattr(whatsapp, "WHATSAPP_PHONE_NUMBER_ID", "123456")
+
+    sent_payloads = []
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json=None, headers=None):
+            sent_payloads.append(json)
+            return httpx.Response(500, text="Server error", request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+
+    long_advisory = "Apply balanced NPK fertilizer and monitor leaves carefully. " * 22
+    msg = (
+        f"{long_advisory}\n\n"
+        "💡 You can also ask:\n"
+        "1. What is the urea dosage?\n"
+        "2. When should I irrigate?"
+    )
+    ok = await whatsapp.send_whatsapp_message("919876543210", msg)
+    assert ok is False
+    assert len(sent_payloads) == 1
+    assert sent_payloads[0]["type"] == "text"
+
+
+@pytest.mark.anyio
+async def test_send_whatsapp_message_split_falls_back_when_interactive_fails(monkeypatch):
+    import httpx
+    from app.api import whatsapp
+
+    monkeypatch.setattr(whatsapp, "WHATSAPP_TOKEN", "mock_token")
+    monkeypatch.setattr(whatsapp, "WHATSAPP_PHONE_NUMBER_ID", "123456")
+
+    sent_payloads = []
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json=None, headers=None):
+            sent_payloads.append(json)
+            if json.get("type") == "interactive":
+                raise httpx.ConnectError("transient network issue")
+            return httpx.Response(200, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+
+    long_advisory = "Apply balanced NPK fertilizer and monitor leaves carefully. " * 22
+    msg = (
+        f"{long_advisory}\n\n"
+        "💡 You can also ask:\n"
+        "1. What is the urea dosage?\n"
+        "2. When should I irrigate?"
+    )
+    ok = await whatsapp.send_whatsapp_message("919876543210", msg)
+    assert ok is True
+    assert [p["type"] for p in sent_payloads] == ["text", "interactive", "text"]
+    assert "What is the urea dosage?" in sent_payloads[2]["text"]["body"]
+
+
+@pytest.mark.anyio
+async def test_process_inbound_voice_message_sends_interactive_buttons(monkeypatch):
+    import httpx
+    from app import config
+    from app.api import whatsapp
+
+    _setup_isolated_sqlite(monkeypatch)
+    monkeypatch.setattr(config, "CHAT_ENCRYPTION_KEY", None)
+    monkeypatch.setattr(config, "CHAT_ENCRYPTION_REQUIRED", False)
+    monkeypatch.setattr(whatsapp, "WHATSAPP_TOKEN", "mock_token")
+    monkeypatch.setattr(whatsapp, "WHATSAPP_PHONE_NUMBER_ID", "123456")
+    monkeypatch.setattr(
+        whatsapp,
+        "download_whatsapp_media",
+        AsyncMock(return_value=(b"ogg-bytes", "audio/ogg")),
+    )
+    monkeypatch.setattr(
+        whatsapp,
+        "transcribe_audio_with_gemini",
+        AsyncMock(return_value=("How to grow mustard?", 25)),
+    )
+    monkeypatch.setattr(
+        whatsapp,
+        "answer_question",
+        lambda *args, **kwargs: (
+            "Sow mustard in October.\n\n"
+            "💡 You can also ask:\n"
+            "1. Best mustard variety?\n"
+            "2. Recommended spacing?",
+            ["crops:1"],
+        ),
+    )
+
+    sent_payloads = []
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json=None, headers=None):
+            sent_payloads.append(json)
+            return httpx.Response(200, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+
+    await whatsapp.process_inbound_voice_message("919876543210", "media-voice-1")
+    assert len(sent_payloads) == 1
+    assert sent_payloads[0]["type"] == "interactive"
+    assert [b["reply"]["title"] for b in sent_payloads[0]["interactive"]["action"]["buttons"]] == [
+        "Option 1",
+        "Option 2",
+    ]
+
+
+def test_whatsapp_webhook_receives_list_reply_and_id_fallback(monkeypatch):
+    mock_process = AsyncMock()
+    monkeypatch.setattr("app.api.whatsapp.process_inbound_message", mock_process)
+
+    payload = {
+        "object": "whatsapp_business_account",
+        "entry": [
+            {
+                "id": "123",
+                "changes": [
+                    {
+                        "value": {
+                            "messaging_product": "whatsapp",
+                            "messages": [
+                                {
+                                    "from": "919876543210",
+                                    "id": "wamid.list_1",
+                                    "type": "interactive",
+                                    "interactive": {
+                                        "type": "list_reply",
+                                        "list_reply": {"id": "2", "title": "   "},
+                                    },
+                                }
+                            ],
+                        },
+                        "field": "messages",
+                    }
+                ],
+            }
+        ],
+    }
+
+    response = client.post("/whatsapp/webhook", json=payload)
+    assert response.status_code == 200
+    mock_process.assert_called_once_with(
+        "919876543210",
+        "2",
+        user_id="919876543210",
+        phone_number="919876543210",
+    )
+
+
+
+def test_whatsapp_webhook_receives_interactive_button_reply(monkeypatch):
+    mock_process = AsyncMock()
+    monkeypatch.setattr("app.api.whatsapp.process_inbound_message", mock_process)
+
+    payload = {
+        "object": "whatsapp_business_account",
+        "entry": [
+            {
+                "id": "123456789",
+                "changes": [
+                    {
+                        "value": {
+                            "messaging_product": "whatsapp",
+                            "contacts": [
+                                {"profile": {"name": "Kisan Bhai"}, "user_id": "IN.BSUID_TAP_1"}
+                            ],
+                            "messages": [
+                                {
+                                    "from": "919876543210",
+                                    "from_user_id": "IN.BSUID_TAP_1",
+                                    "id": "wamid.interactive_1",
+                                    "timestamp": "1720000001",
+                                    "type": "interactive",
+                                    "interactive": {
+                                        "type": "button_reply",
+                                        "button_reply": {"id": "1", "title": "Option 1"},
+                                    },
+                                }
+                            ],
+                        },
+                        "field": "messages",
+                    }
+                ],
+            }
+        ],
+    }
+
+    response = client.post("/whatsapp/webhook", json=payload)
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+    mock_process.assert_called_once_with(
+        "919876543210",
+        "Option 1",
+        user_id="IN.BSUID_TAP_1",
+        phone_number="919876543210",
+        display_name="Kisan Bhai",
+    )
+
+
+def test_whatsapp_webhook_ignores_empty_interactive_payload(monkeypatch):
+    mock_process = AsyncMock()
+    monkeypatch.setattr("app.api.whatsapp.process_inbound_message", mock_process)
+
+    payload = {
+        "object": "whatsapp_business_account",
+        "entry": [
+            {
+                "id": "123",
+                "changes": [
+                    {
+                        "value": {
+                            "messaging_product": "whatsapp",
+                            "messages": [
+                                {
+                                    "from": "919876543210",
+                                    "id": "wamid.interactive_empty",
+                                    "type": "interactive",
+                                    "interactive": {"type": "button_reply", "button_reply": {}},
+                                }
+                            ],
+                        }
+                    }
+                ],
+            }
+        ],
+    }
+
+    response = client.post("/whatsapp/webhook", json=payload)
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+    mock_process.assert_not_called()
+
+
+def test_whatsapp_interactive_button_tap_resolves_followup_end_to_end(monkeypatch):
+    from sqlalchemy import create_engine
+    from sqlalchemy.pool import StaticPool
+    from app import config
+    from app.database import db, schema
+    from app.services import history_service, query, token_service, user_service
+
+    test_engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    monkeypatch.setattr(db, "engine", test_engine)
+    monkeypatch.setattr(schema, "engine", test_engine)
+    monkeypatch.setattr(user_service, "engine", test_engine)
+    monkeypatch.setattr(token_service, "engine", test_engine)
+    monkeypatch.setattr(history_service, "engine", test_engine)
+    monkeypatch.setattr(config, "CHAT_ENCRYPTION_KEY", None)
+    monkeypatch.setattr(config, "CHAT_ENCRYPTION_REQUIRED", False)
+    schema.init_db(test_engine)
+
+    monkeypatch.setattr(query, "LLM_PROVIDER", "groq")
+    monkeypatch.setattr(query, "GROQ_API_KEY", "mock_key")
+    monkeypatch.setattr(query, "retrieve", lambda q: [])
+
+    seen_prompts = []
+
+    def fake_exec(messages, temperature=0.2):
+        seen_prompts.append(messages[-1]["content"])
+        if len(seen_prompts) == 1:
+            return (
+                "Grow disease-resistant wheat varieties.\n\n"
+                "💡 You can also ask:\n"
+                "1. Which fertilizer dose is best for wheat?\n"
+                "2. When should I irrigate wheat?",
+                20,
+                "groq",
+            )
+        return ("Apply 120 kg N per hectare in split doses.", 18, "groq")
+
+    monkeypatch.setattr(query, "execute_chat_completion", fake_exec)
+    sent = []
+    monkeypatch.setattr(
+        "app.api.whatsapp.send_whatsapp_message",
+        AsyncMock(side_effect=lambda to, txt: sent.append(txt) or True),
+    )
+
+    def wrap_payload(msg):
+        return {
+            "object": "whatsapp_business_account",
+            "entry": [{"id": "1", "changes": [{"value": {"messages": [msg]}, "field": "messages"}]}],
+        }
+
+    res1 = client.post(
+        "/whatsapp/webhook",
+        json=wrap_payload({
+            "from": "919876543210",
+            "from_user_id": "IN.BSUID_E2E_TAP",
+            "id": "m1",
+            "type": "text",
+            "text": {"body": "How to grow wheat?"},
+        }),
+    )
+    assert res1.status_code == 200
+
+    res2 = client.post(
+        "/whatsapp/webhook",
+        json=wrap_payload({
+            "from": "919876543210",
+            "from_user_id": "IN.BSUID_E2E_TAP",
+            "id": "m2",
+            "type": "interactive",
+            "interactive": {
+                "type": "button_reply",
+                "button_reply": {"id": "1", "title": "Option 1"},
+            },
+        }),
+    )
+    assert res2.status_code == 200
+    assert "Which fertilizer dose is best for wheat?" in seen_prompts[1]
+    assert "120 kg N per hectare" in sent[1]

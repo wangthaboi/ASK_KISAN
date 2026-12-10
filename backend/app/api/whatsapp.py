@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import logging
+import re
 from typing import Any
 
 import httpx
@@ -19,6 +20,7 @@ from app.config import (
 )
 from app.services.query import (
     answer_question,
+    extract_followup_questions,
     is_crop_image_diagnosis_enabled,
     is_voice_messaging_enabled,
     normalize_whatsapp_formatting,
@@ -71,8 +73,154 @@ def verify_meta_signature(payload_bytes: bytes, signature_header: str | None) ->
     return is_valid
 
 
+WHATSAPP_INTERACTIVE_BODY_LIMIT = 1024
+WHATSAPP_BUTTON_TITLE_LIMIT = 20
+WHATSAPP_MAX_REPLY_BUTTONS = 3
+_FOLLOWUP_HEADING_PATTERN = re.compile(r"(?im)^\s*\*?\s*💡\s*\*?You can also ask\s*:?\*?\s*(?:\n|$)")
+
+
+def split_followup_section(message_text: str) -> tuple[str, str, list[str]]:
+    """Split an advisory into (main_body, followup_section, followup_questions)."""
+    questions = extract_followup_questions(message_text)
+    if not questions or not message_text:
+        return message_text, "", []
+
+    match = _FOLLOWUP_HEADING_PATTERN.search(message_text)
+    if match:
+        main_body = message_text[: match.start()].strip()
+        followup_section = message_text[match.start() :].strip()
+        return main_body, followup_section, questions
+
+    lines = message_text.splitlines()
+    split_idx = len(lines)
+    for idx in range(len(lines) - 1, -1, -1):
+        stripped = lines[idx].strip()
+        if not stripped:
+            if split_idx < len(lines):
+                split_idx = idx
+            continue
+        if re.match(r"^\d+[.)]\s+.+\?$", stripped):
+            split_idx = idx
+        else:
+            break
+
+    main_body = "\n".join(lines[:split_idx]).strip()
+    followup_section = "\n".join(lines[split_idx:]).strip()
+    return main_body, followup_section, questions
+
+
+def _truncate_for_interactive(text: str, limit: int = WHATSAPP_INTERACTIVE_BODY_LIMIT) -> str:
+    """Ensure interactive body text fits Meta's 1,024-character limit."""
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1].rstrip() + "…"
+
+
+def build_text_payload(to_phone: str, body_text: str) -> dict[str, Any]:
+    """Build a Meta WhatsApp Cloud API plain-text message payload."""
+    return {
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": to_phone,
+        "type": "text",
+        "text": {
+            "preview_url": False,
+            "body": body_text,
+        },
+    }
+
+
+def _compact_followup_body(
+    body_text: str,
+    followup_questions: list[str],
+    limit: int = WHATSAPP_INTERACTIVE_BODY_LIMIT,
+) -> str:
+    """Keep all numbered follow-up questions visible within Meta's interactive body limit."""
+    if len(body_text) <= limit:
+        return body_text
+    questions = followup_questions[:WHATSAPP_MAX_REPLY_BUTTONS]
+    if not questions:
+        return _truncate_for_interactive(body_text, limit)
+
+    header = "💡 You can also ask:"
+    overhead = len(header) + sum(len(f"\n{idx}. ") for idx in range(1, len(questions) + 1))
+    remaining = max(limit - overhead, len(questions))
+    lengths = [len(q) for q in questions]
+    if sum(lengths) <= remaining:
+        lines = [f"{idx}. {q}" for idx, q in enumerate(questions, start=1)]
+    else:
+        caps = [0] * len(questions)
+        budget = remaining
+        pending = sorted(range(len(questions)), key=lambda i: lengths[i])
+        for pos, idx in enumerate(pending):
+            share = max(1, budget // (len(pending) - pos))
+            take = min(lengths[idx], share)
+            caps[idx] = take
+            budget -= take
+        lines = [
+            f"{idx + 1}. {q if len(q) <= caps[idx] else q[: max(1, caps[idx] - 1)].rstrip() + '…'}"
+            for idx, q in enumerate(questions)
+        ]
+
+    compacted = f"{header}\n" + "\n".join(lines)
+    return _truncate_for_interactive(compacted, limit)
+
+
+def build_interactive_button_payload(
+    to_phone: str,
+    body_text: str,
+    followup_questions: list[str],
+) -> dict[str, Any]:
+    """Build a Meta WhatsApp Cloud API interactive reply-button payload."""
+    buttons = [
+        {
+            "type": "reply",
+            "reply": {
+                "id": str(idx),
+                "title": f"Option {idx}"[:WHATSAPP_BUTTON_TITLE_LIMIT],
+            },
+        }
+        for idx, _ in enumerate(followup_questions[:WHATSAPP_MAX_REPLY_BUTTONS], start=1)
+    ]
+    return {
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": to_phone,
+        "type": "interactive",
+        "interactive": {
+            "type": "button",
+            "body": {"text": _compact_followup_body(body_text, followup_questions)},
+            "action": {"buttons": buttons},
+        },
+    }
+
+
+async def _post_whatsapp_payload(
+    client: httpx.AsyncClient,
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    to_phone: str,
+) -> bool:
+    """Send a single WhatsApp Graph API payload and report success."""
+    try:
+        response = await client.post(url, json=payload, headers=headers)
+        if response.status_code >= 400:
+            logger.error(
+                "Meta Graph API error (%s): %d - %s",
+                payload.get("type"),
+                response.status_code,
+                response.text,
+            )
+            return False
+        return True
+    except Exception as exc:
+        logger.exception("Failed to dispatch WhatsApp %s message to %s: %s", payload.get("type"), to_phone, exc)
+        return False
+
+
 async def send_whatsapp_message(to_phone: str, message_text: str) -> bool:
-    """Send a text message back to a farmer via Meta WhatsApp Graph API."""
+    """Send a message to a farmer via Meta WhatsApp Graph API, adding Reply Buttons for follow-ups."""
     if not WHATSAPP_TOKEN or not WHATSAPP_PHONE_NUMBER_ID:
         logger.error("WhatsApp credentials not configured; cannot send message.")
         return False
@@ -83,31 +231,56 @@ async def send_whatsapp_message(to_phone: str, message_text: str) -> bool:
         "Authorization": f"Bearer {WHATSAPP_TOKEN}",
         "Content-Type": "application/json",
     }
-    payload = {
-        "messaging_product": "whatsapp",
-        "recipient_type": "individual",
-        "to": to_phone,
-        "type": "text",
-        "text": {
-            "preview_url": False,
-            "body": message_text,
-        },
-    }
 
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            response = await client.post(url, json=payload, headers=headers)
-            if response.status_code >= 400:
-                logger.error(
-                    "Meta Graph API error: %d - %s",
-                    response.status_code,
-                    response.text,
-                )
+    main_body, followup_section, questions = split_followup_section(message_text)
+
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        if not questions:
+            return await _post_whatsapp_payload(
+                client, url, headers, build_text_payload(to_phone, message_text), to_phone
+            )
+
+        if len(message_text) <= WHATSAPP_INTERACTIVE_BODY_LIMIT:
+            interactive_payload = build_interactive_button_payload(to_phone, message_text, questions)
+            if await _post_whatsapp_payload(client, url, headers, interactive_payload, to_phone):
+                return True
+            return await _post_whatsapp_payload(
+                client, url, headers, build_text_payload(to_phone, message_text), to_phone
+            )
+
+        if main_body:
+            main_ok = await _post_whatsapp_payload(
+                client, url, headers, build_text_payload(to_phone, main_body), to_phone
+            )
+            if not main_ok:
                 return False
+
+        followup_body = followup_section or "\n".join(
+            f"{idx}. {q}" for idx, q in enumerate(questions, start=1)
+        )
+        interactive_payload = build_interactive_button_payload(to_phone, followup_body, questions)
+        if await _post_whatsapp_payload(client, url, headers, interactive_payload, to_phone):
             return True
-    except Exception as exc:
-        logger.exception("Failed to dispatch WhatsApp message to %s: %s", to_phone, exc)
-        return False
+        return await _post_whatsapp_payload(
+            client, url, headers, build_text_payload(to_phone, followup_body), to_phone
+        )
+
+
+def extract_interactive_reply_text(message: dict[str, Any]) -> str:
+    """Extract the selected option text/id from a WhatsApp interactive reply payload."""
+    interactive = message.get("interactive")
+    if not isinstance(interactive, dict):
+        return ""
+    interactive_type = interactive.get("type")
+    reply_obj = interactive.get(interactive_type) if isinstance(interactive_type, str) else None
+    if not isinstance(reply_obj, dict):
+        reply_obj = interactive.get("button_reply") or interactive.get("list_reply")
+    if not isinstance(reply_obj, dict):
+        return ""
+    title = reply_obj.get("title")
+    reply_id = reply_obj.get("id")
+    value = title if isinstance(title, str) and title.strip() else reply_id
+    return value.strip() if isinstance(value, str) else ""
 
 
 def extract_sender_display_name(
@@ -390,14 +563,18 @@ async def receive_webhook(
                     {"display_name": sender_display_name} if sender_display_name else {}
                 )
 
-                if msg_type == "text":
-                    text_body = message.get("text", {}).get("body", "").strip()
-                    if text_body:
+                if msg_type in ("text", "interactive"):
+                    inbound_text = (
+                        ((message.get("text") or {}).get("body") or "").strip()
+                        if msg_type == "text"
+                        else extract_interactive_reply_text(message)
+                    )
+                    if inbound_text:
                         # Schedule background processing to keep HTTP 200 response immediate
                         background_tasks.add_task(
                             process_inbound_message,
                             reply_target,
-                            text_body,
+                            inbound_text,
                             user_id=effective_user_id,
                             phone_number=sender_phone,
                             **display_name_kwargs,

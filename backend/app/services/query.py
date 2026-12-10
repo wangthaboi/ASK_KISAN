@@ -24,6 +24,7 @@ from app.services.user_service import (
     get_or_create_user,
     get_user_tier_history_limit,
     handle_location_update_turn,
+    is_location_declined,
     is_valid_location_reply,
     needs_user_location,
     save_user_location,
@@ -35,6 +36,7 @@ from app.services.token_service import (
     get_quota_exceeded_message,
     get_quota_unavailable_message,
 )
+from app.services.crypto_service import ensure_encryption_ready
 from app.services.history_service import (
     get_recent_history,
     parse_option_selection,
@@ -432,8 +434,14 @@ def execute_chat_completion(
     return answer, tokens, "groq-fallback" if provider == "groq-fallback" else "groq"
 
 
-def build_user_context(user: dict | None) -> str:
-    """Build FARMER PROFILE CONTEXT whenever the farmer's name or location is known."""
+LOCATION_DECLINE_NOTE = (
+    "No problem! Sharing your district or state anytime helps provide more specific and accurate "
+    "local answers — here is general guidance for now:\n\n"
+)
+
+
+def build_user_context(user: dict | None, nudge_location_followups: bool = False) -> str:
+    """Build FARMER PROFILE CONTEXT and optional subtle follow-up nudges when location is missing."""
     if not user:
         return ""
     parts = []
@@ -443,9 +451,20 @@ def build_user_context(user: dict | None) -> str:
         parts.append(f"Name: {name}")
     if location:
         parts.append(f"Location: {location}")
-    if not parts:
-        return ""
-    return "\n\nFARMER PROFILE CONTEXT:\n" + ". ".join(parts) + "."
+
+    sections = []
+    if parts:
+        sections.append("\n\nFARMER PROFILE CONTEXT:\n" + ". ".join(parts) + ".")
+    if not location and nudge_location_followups:
+        sections.append(
+            "\n\nLOCATION FOLLOW-UP NUDGE:\n"
+            "The farmer's district/state is not saved yet. Do NOT ask for their location in the main answer. "
+            "Instead, naturally phrase the 2 follow-up questions under '💡 You can also ask:' so they relate "
+            "to the farmer's topic while inviting local or actionable next steps (for example, asking "
+            "'How do I apply for <this scheme>?' when discussing a scheme, or using natural regional "
+            "phrasing like 'in my area' / 'for my region'), keeping them helpful and unobtrusive."
+        )
+    return "".join(sections)
 
 
 def answer_question(
@@ -470,8 +489,11 @@ def answer_question(
     effective_user_id = user_id
     effective_question = question
     is_resolving_pending_location = False
+    location_declined_turn = False
+    skip_location_prompt = False
 
     if user_id:
+        ensure_encryption_ready()
         user = get_or_create_user(user_id, phone_number=phone_number, display_name=display_name)
         effective_user_id = user["user_id"]
 
@@ -497,13 +519,30 @@ def answer_question(
         # Handle Turn 2 when awaiting location for a saved pending question
         if user.get("onboarding_step") == "awaiting_location_for_query":
             saved_pending = (user.get("pending_question") or "").strip()
-            if saved_pending and not is_blatantly_out_of_scope(question) and is_valid_location_reply(question):
+            if is_location_declined(question):
+                clear_pending_location_question(effective_user_id)
+                user["onboarding_step"] = "completed"
+                user["pending_question"] = None
+                if not saved_pending:
+                    declined_msg = (
+                        "No problem! Sharing your district or state anytime helps provide more specific "
+                        "and accurate local answers. How can I help you with your farming today?"
+                    )
+                    record_token_usage(effective_user_id, 0)
+                    save_chat_turn(effective_user_id, "user", question, tokens=0)
+                    save_chat_turn(effective_user_id, "assistant", declined_msg, tokens=0)
+                    return declined_msg, ["location-declined"]
+                effective_question = saved_pending
+                location_declined_turn = True
+                skip_location_prompt = True
+            elif saved_pending and not is_blatantly_out_of_scope(question) and is_valid_location_reply(question):
                 cleaned_loc = save_user_location(effective_user_id, question)
                 user["location"] = cleaned_loc
                 user["onboarding_step"] = "completed"
                 user["pending_question"] = None
                 effective_question = saved_pending
                 is_resolving_pending_location = True
+                skip_location_prompt = True
             else:
                 clear_pending_location_question(effective_user_id)
                 user["onboarding_step"] = "completed"
@@ -534,7 +573,7 @@ def answer_question(
     if (
         user
         and effective_user_id
-        and not is_resolving_pending_location
+        and not skip_location_prompt
         and not (user.get("location") or "").strip()
         and needs_user_location(effective_question)
     ):
@@ -557,7 +596,10 @@ def answer_question(
 
     results = retrieve(retrieval_query)
     sources = source_references(results)
-    user_context = build_user_context(user)
+    user_context = build_user_context(
+        user,
+        nudge_location_followups=bool(user and not saved_location and not location_declined_turn),
+    )
 
     prompt_question = (
         f"{effective_question} (Farmer's location: {saved_location})"
@@ -588,6 +630,8 @@ def answer_question(
     ]
     answer, tokens_used, _ = execute_chat_completion(messages, temperature=0.2)
     answer = normalize_whatsapp_formatting(answer)
+    if location_declined_turn:
+        answer = f"{LOCATION_DECLINE_NOTE}{answer}"
 
     # Record tokens and conversation history
     if effective_user_id:

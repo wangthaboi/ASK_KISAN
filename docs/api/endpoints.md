@@ -8,7 +8,7 @@
 | GET | `/tables` | Protected by `X-Admin-Key`; calls database helper to return table names. | Implemented; admin-authenticated |
 | POST | `/sync-embeddings` | Protected by `X-Admin-Key` and `5/minute` IP limit; syncs unindexed records to `vector_embeddings`. | Implemented; admin-authenticated |
 | POST | `/query` | Validates an anonymous farmer question, retrieves grounded source material, and returns an AI answer with source identifiers. | Implemented; anonymous only (`user_id` not accepted) |
-| GET / POST | `/whatsapp/webhook` | Verifies Meta webhook challenge and processes HMAC-verified WhatsApp text, voice, and crop image messages asynchronously using BSUID/phone identity. | Implemented |
+| GET / POST | `/whatsapp/webhook` | Verifies Meta webhook challenge and processes HMAC-verified WhatsApp text, interactive reply button/list taps, voice, and crop image messages asynchronously using BSUID/phone identity; outbound advisories with follow-up options attach Reply Buttons (`Option 1` / `Option 2`, splitting messages >1,024 chars with plain-text fallback). | Implemented |
 
 ## `POST /query`
 

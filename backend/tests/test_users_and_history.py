@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.pool import StaticPool
 
+from app import config
 from app.main import app
 from app.database import schema, db
 from app.services import user_service, token_service, history_service, query
@@ -27,6 +28,8 @@ def setup_test_database(monkeypatch):
     monkeypatch.setattr(user_service, "engine", test_engine)
     monkeypatch.setattr(token_service, "engine", test_engine)
     monkeypatch.setattr(history_service, "engine", test_engine)
+    monkeypatch.setattr(config, "CHAT_ENCRYPTION_KEY", None)
+    monkeypatch.setattr(config, "CHAT_ENCRYPTION_REQUIRED", False)
     schema.init_db(test_engine)
     yield test_engine
 
@@ -215,6 +218,37 @@ def test_chat_history_prunes_beyond_tier_limit_plus_buffer():
     assert tuple(pro_rows[1]) == ("assistant", "Pro A3")
     assert tuple(pro_rows[-2]) == ("user", "Pro Q17")
     assert tuple(pro_rows[-1]) == ("assistant", "Pro A17")
+
+
+def test_chat_history_prunes_beyond_tier_limit_when_encrypted(monkeypatch):
+    """Verify pruning retains exact Q&A pairs and decrypts cleanly when CHAT_ENCRYPTION_KEY is enabled."""
+    from cryptography.fernet import Fernet
+    from sqlalchemy import select
+    from app.database.schema import chat_history_table
+
+    key = Fernet.generate_key().decode()
+    monkeypatch.setattr(config, "CHAT_ENCRYPTION_KEY", key)
+    monkeypatch.setattr(config, "CHAT_ENCRYPTION_REQUIRED", True)
+
+    free_user = "919800333000"
+    user_service.get_or_create_user(free_user)
+    for i in range(1, 14):
+        history_service.save_chat_turn(free_user, "user", f"Enc Q{i}")
+        history_service.save_chat_turn(free_user, "assistant", f"Enc A{i}")
+
+    with db.engine.connect() as conn:
+        raw_rows = conn.execute(
+            select(chat_history_table.c.role, chat_history_table.c.content)
+            .where(chat_history_table.c.user_id == free_user)
+            .order_by(chat_history_table.c.id.asc())
+        ).fetchall()
+
+    assert len(raw_rows) == 22
+    assert all(row[1].startswith("enc:v1:") for row in raw_rows)
+    recent = history_service.get_recent_history(free_user, limit=22)
+    assert len(recent) == 22
+    assert recent[0] == {"role": "user", "content": "Enc Q3"}
+    assert recent[-1] == {"role": "assistant", "content": "Enc A13"}
 
 
 def test_query_integration_direct_question_without_onboarding(monkeypatch):
@@ -627,3 +661,176 @@ def test_option_reply_not_saved_as_location_when_awaiting_location():
 
 
 
+def test_needs_user_location_distinguishes_actionable_schemes_from_definitions():
+    # Actionable / eligibility / subsidy / listing scheme questions trigger location
+    assert user_service.needs_user_location("How do I apply for PM-KISAN?") is True
+    assert user_service.needs_user_location("How do I apply for PM Kisan?") is True
+    assert user_service.needs_user_location("Am I eligible for PMFBY crop insurance?") is True
+    assert user_service.needs_user_location("What subsidies can I get for drip irrigation?") is True
+    assert user_service.needs_user_location("What subsidies are available for organic farming?") is True
+    assert user_service.needs_user_location("What subsidies are available for wheat?") is True
+    assert user_service.needs_user_location("What subsidies are available for small farmers?") is True
+    assert user_service.needs_user_location("How to apply for crop insurance in Hindi?") is True
+    assert user_service.needs_user_location("How do I apply for land registration?") is True
+    assert user_service.needs_user_location("Which government schemes are available for farmers?") is True
+    assert user_service.needs_user_location("How to do land registration and mutation?") is True
+    assert user_service.needs_user_location("PM-KISAN yojana ke liye aavedan kaise kare?") is True
+    assert user_service.needs_user_location("सरकारी योजना में आवेदन कैसे करें?") is True
+
+    # Generic definitions and place-named scheme queries do NOT trigger location
+    assert user_service.needs_user_location("What is PM-KISAN?") is False
+    assert user_service.needs_user_location("Tell me about PMFBY?") is False
+    assert user_service.needs_user_location("What is Kisan Credit Card?") is False
+    assert user_service.needs_user_location("How do I apply for PM-KISAN in Bihar?") is False
+    assert user_service.needs_user_location("What subsidies are available for Maharashtra?") is False
+
+
+def test_location_declined_detection_and_real_place_safety():
+    for refusal in [
+        "No I dont want to share my location",
+        "No, I don't want to share",
+        "No I don\u2019t want to share my location",
+        "I won\u2019t share my location",
+        "I prefer not to share my location",
+        "skip",
+        "no thanks",
+        "not sharing",
+        "nahi batana",
+        "no",
+    ]:
+        assert user_service.is_location_declined(refusal) is True
+        assert user_service.is_valid_location_reply(refusal) is False
+
+    for place in ["Noida", "Noida, Uttar Pradesh", "Nagpur", "Kalimpong, West Bengal"]:
+        assert user_service.is_location_declined(place) is False
+        assert user_service.is_valid_location_reply(place) is True
+
+
+def test_missing_location_adds_subtle_followup_nudge_only_for_identified_users(monkeypatch):
+    monkeypatch.setattr(query, "LLM_PROVIDER", "groq")
+    monkeypatch.setattr(query, "GROQ_API_KEY", "mock_groq_key")
+    monkeypatch.setattr(query, "retrieve", lambda q: [])
+
+    captured_systems = []
+
+    def fake_create(**kwargs):
+        captured_systems.append(kwargs["messages"][0]["content"])
+        resp = MagicMock()
+        resp.choices = [MagicMock(message=MagicMock(content="PM-KISAN provides Rs 6,000/year."))]
+        resp.usage = MagicMock(total_tokens=20)
+        return resp
+
+    mock_client = MagicMock()
+    mock_client.chat.completions.create.side_effect = fake_create
+    monkeypatch.setattr(query, "get_groq_client", lambda: mock_client)
+
+    # Anonymous /query (user_id=None) -> NO location follow-up nudge
+    query.answer_question("What is PM-KISAN?", "en")
+    assert "LOCATION FOLLOW-UP NUDGE" not in captured_systems[0]
+
+    # Identified user with location=None -> includes subtle nudge
+    uid = "919777111222"
+    user_service.get_or_create_user(uid, display_name="Asha")
+    query.answer_question("What is PM-KISAN?", "en", user_id=uid)
+    assert "LOCATION FOLLOW-UP NUDGE" in captured_systems[1]
+
+    # Identified user with saved location -> nudge omitted
+    user_service.save_user_location(uid, "Pune, Maharashtra")
+    query.answer_question("What is PM-KISAN?", "en", user_id=uid)
+    assert "LOCATION FOLLOW-UP NUDGE" not in captured_systems[2]
+
+
+def test_location_decline_answers_pending_question_with_accuracy_note(monkeypatch):
+    monkeypatch.setattr(query, "LLM_PROVIDER", "groq")
+    monkeypatch.setattr(query, "GROQ_API_KEY", "mock_groq_key")
+    monkeypatch.setattr(query, "retrieve", lambda q: [])
+
+    seen_prompts = []
+
+    def fake_create(**kwargs):
+        seen_prompts.append(kwargs["messages"][-1]["content"])
+        resp = MagicMock()
+        resp.choices = [
+            MagicMock(
+                message=MagicMock(
+                    content=(
+                        "Visit pmkisan.gov.in with your Aadhaar and land records.\n\n"
+                        "💡 You can also ask:\n"
+                        "1. What documents are needed?\n"
+                        "2. How to check beneficiary status?"
+                    )
+                )
+            )
+        ]
+        resp.usage = MagicMock(total_tokens=30)
+        return resp
+
+    mock_client = MagicMock()
+    mock_client.chat.completions.create.side_effect = fake_create
+    monkeypatch.setattr(query, "get_groq_client", lambda: mock_client)
+
+    uid = "919777333444"
+    user_service.get_or_create_user(uid)
+
+    # Turn 1: actionable scheme question triggers location request
+    r1, s1 = query.answer_question("How do I apply for PM-KISAN?", "en", user_id=uid)
+    assert s1 == ["location-request"]
+    assert "Where are you located" in r1
+
+    # Turn 2: farmer refuses to share location -> answers Turn 1 + adds accuracy note, keeps location=None
+    r2, s2 = query.answer_question("No I dont want to share my location", "en", user_id=uid)
+    assert s2 == ["general-advisory"]
+    assert "How do I apply for PM-KISAN?" in seen_prompts[0]
+    assert "more specific and accurate" in r2.lower()
+    assert "Visit pmkisan.gov.in" in r2
+    assert r2.index("more specific and accurate") < r2.index("💡 You can also ask:")
+
+    user_after = user_service.get_or_create_user(uid)
+    assert user_after["location"] is None
+    assert user_after["onboarding_step"] == "completed"
+    assert user_after["pending_question"] is None
+
+
+def test_followup_option_tap_triggers_location_capture_when_location_missing(monkeypatch):
+    monkeypatch.setattr(query, "LLM_PROVIDER", "groq")
+    monkeypatch.setattr(query, "GROQ_API_KEY", "mock_groq_key")
+    monkeypatch.setattr(query, "retrieve", lambda q: [])
+
+    captured = []
+
+    def fake_create(**kwargs):
+        captured.append(kwargs["messages"][-1]["content"])
+        resp = MagicMock()
+        if len(captured) == 1:
+            content = (
+                "PM-KISAN provides Rs 6,000 per year to eligible farmer families.\n\n"
+                "💡 You can also ask:\n"
+                "1. How do I apply for PM-KISAN?\n"
+                "2. What crops grow best in my area?"
+            )
+        else:
+            content = "In Nashik, apply via CSC or MahaDBT with 7/12 extract."
+        resp.choices = [MagicMock(message=MagicMock(content=content))]
+        resp.usage = MagicMock(total_tokens=25)
+        return resp
+
+    mock_client = MagicMock()
+    mock_client.chat.completions.create.side_effect = fake_create
+    monkeypatch.setattr(query, "get_groq_client", lambda: mock_client)
+
+    uid = "919777555666"
+    user_service.get_or_create_user(uid)
+
+    # Turn 1: generic question answers immediately
+    _, s1 = query.answer_question("What is PM-KISAN?", "en", user_id=uid)
+    assert s1 == ["general-advisory"]
+
+    # Turn 2: tapping Option 1 resolves to "How do I apply for PM-KISAN?" and triggers location capture
+    r2, s2 = query.answer_question("Option 1", "en", user_id=uid)
+    assert s2 == ["location-request"]
+    assert "Where are you located" in r2
+
+    # Turn 3: supplying location answers "How do I apply for PM-KISAN?" for Nashik
+    r3, _ = query.answer_question("Nashik, Maharashtra", "en", user_id=uid)
+    assert "Nashik" in r3
+    assert "How do I apply for PM-KISAN?" in captured[1]

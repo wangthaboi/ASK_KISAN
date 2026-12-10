@@ -12,6 +12,7 @@ from app.database.schema import (
     chat_history_table,
     init_db,
 )
+from app.services.crypto_service import decrypt_text, encrypt_text
 from app.services.history_service import parse_option_selection
 
 logger = logging.getLogger(__name__)
@@ -30,6 +31,8 @@ EXPLICIT_LOCAL_PATTERNS = [
     r"\b(?:my|our)\s+(?:location|area|region|district|state|city|town|village|place|farm|land|zone|climate|weather|soil|mandi|market)\b",
     r"\b(?:around\s+here|locally|nearby|where\s+i\s+(?:live|stay|farm|am)|this\s+(?:area|district|state|region|place|village|town|city))\b",
     r"\b(?:grow|plant|sow|weather|mandi|scheme|subsidy)\s+here\b",
+    r"\b(?:mere|hamare)\s+(?:kshetra|ilake|jile|rajya|gaon)\b",
+    r"(?:मेरे|हमारे)\s+(?:क्षेत्र|इलाके|जिले|राज्य|गाँव|गांव)",
 ]
 
 IMPLIED_LOCAL_PATTERNS = [
@@ -39,12 +42,59 @@ IMPLIED_LOCAL_PATTERNS = [
     r"\b(?:nearest|nearby)\s+(?:mandi|krishi|kvk|market)\b",
 ]
 
+SCHEME_ENTITY_PATTERN = (
+    r"(?:\b(?:schemes?|yojana|yojna|subsidy|subsidies|pm-kisan|pm\s+kisan|pmfby|kcc|"
+    r"kisan\s+credit\s+card|crop\s+insurance|land\s+registration|land\s+records?|mutation)\b"
+    r"|योजना|सब्सिडी|बीमा)"
+)
+
+SCHEME_ACTION_PATTERN = (
+    r"(?:\b(?:apply|application|register|registration|enroll|enrol|eligible|eligibility|"
+    r"documents?|benefits?|available|status|check|claim|avail|get|how\s+to|how\s+can\s+i|"
+    r"kaise\s+kare|aavedan|patrata)\b"
+    r"|आवेदन|पात्रता|लाभ|कैसे\s*करें)"
+)
+
+LOCATION_DECLINE_EXACT = {"no", "nope", "nah", "skip", "cancel", "pass", "nahi", "mat", "नहीं"}
+
+LOCATION_DECLINE_PATTERNS = [
+    r"\b(?:no\s+thanks|don'?t\s+want\s+to\s+(?:share|tell|give|provide)|"
+    r"do\s+not\s+want\s+to\s+(?:share|tell|give|provide)|won'?t\s+share|will\s+not\s+share|"
+    r"not\s+sharing|prefer\s+not\s+to|rather\s+not|cannot\s+share|can'?t\s+share|"
+    r"don'?t\s+have\s+to\s+share|no\s+location|skip\s+location|without\s+location|"
+    r"privacy|nahi\s+batana|location\s+nahi|mat\s+pucho)\b",
+    r"नहीं\s+बताना",
+]
+
+INDIAN_STATES_AND_UTS = {
+    "andhra pradesh", "arunachal pradesh", "assam", "bihar", "chhattisgarh",
+    "goa", "gujarat", "haryana", "himachal pradesh", "jharkhand", "karnataka",
+    "kerala", "madhya pradesh", "maharashtra", "manipur", "meghalaya",
+    "mizoram", "nagaland", "odisha", "orissa", "punjab", "rajasthan",
+    "sikkim", "tamil nadu", "telangana", "tripura", "uttar pradesh",
+    "uttarakhand", "west bengal", "delhi", "new delhi", "jammu and kashmir",
+    "ladakh", "chandigarh", "puducherry", "pondicherry",
+    "andaman and nicobar", "dadra and nagar haveli", "daman and diu",
+    "lakshadweep",
+}
+
 NON_LOCATION_IN_WORDS = {
     "kharif", "rabi", "zaid", "summer", "winter", "monsoon", "rainy", "spring",
     "autumn", "season", "seasons", "soil", "clay", "loam", "sandy", "pot",
     "pots", "farm", "field", "fields", "garden", "india", "january", "february",
     "march", "april", "may", "june", "july", "august", "september", "october",
     "november", "december",
+    "pm", "farmer", "farmers", "drip", "irrigation", "pm-kisan", "pmfby", "kcc",
+    "kisan", "credit", "card", "crop", "crops", "insurance", "yojana", "yojna",
+    "scheme", "schemes", "subsidy", "subsidies", "tractor", "solar", "pump",
+    "seeds", "fertilizer", "fertilizers", "agriculture", "farming", "me", "us",
+    "land", "registration", "record", "records", "mutation", "online", "offline",
+    "hindi", "english", "small", "marginal", "organic", "dairy", "livestock",
+    "poultry", "wheat", "rice", "paddy", "cotton", "sugarcane", "maize",
+    "onion", "tomato", "potato", "greenhouse", "polyhouse", "sprinkler",
+    "equipment", "machinery", "loan", "loans", "samman", "nidhi", "bima",
+    "fasal", "state", "central", "govt", "government", "detail", "details",
+    "general",
 }
 
 QUESTION_STARTERS = (
@@ -72,6 +122,46 @@ def is_location_change_intent(text: str) -> bool:
     return any(re.search(pat, t, re.IGNORECASE) for pat in LOCATION_CHANGE_PATTERNS)
 
 
+def _has_named_place(lowered_question: str, allow_for_non_state: bool = True) -> bool:
+    """Return True if the question already specifies a concrete place or state name."""
+    cleaned_q = lowered_question.rstrip("?!. ")
+    for match in re.finditer(r"\b(?:in|at|near|around)\s+([a-zA-Z][a-zA-Z\s,.-]{2,40})", cleaned_q):
+        candidate_words = [w.strip("., ") for w in match.group(1).split() if w.strip("., ")]
+        if any(
+            w not in NON_LOCATION_IN_WORDS and w not in {"my", "our", "the", "a", "an", "this"}
+            for w in candidate_words
+        ):
+            return True
+
+    for_match = re.search(r"\bfor\s+([a-zA-Z][a-zA-Z\s,.-]{2,40})$", cleaned_q)
+    if for_match:
+        tail = re.sub(r"\s+", " ", for_match.group(1).strip("., ")).lower()
+        if any(re.search(rf"\b{re.escape(state)}\b", tail) for state in INDIAN_STATES_AND_UTS):
+            return True
+        if allow_for_non_state:
+            candidate_words = [w.strip("., ") for w in tail.split() if w.strip("., ")]
+            if any(
+                w not in NON_LOCATION_IN_WORDS and w not in {"my", "our", "the", "a", "an", "this"}
+                for w in candidate_words
+            ):
+                return True
+
+    return False
+
+
+def is_location_declined(text: str) -> bool:
+    """Detect when a farmer declines or skips sharing their location."""
+    if not text:
+        return False
+    cleaned = re.sub(r"[\u2018\u2019\u02bc'`]", "", text.strip().lower())
+    cleaned = re.sub(r"[\s\".,!?;:]+", " ", cleaned).strip()
+    if not cleaned:
+        return False
+    if cleaned in LOCATION_DECLINE_EXACT:
+        return True
+    return any(re.search(pat, cleaned, re.IGNORECASE) for pat in LOCATION_DECLINE_PATTERNS)
+
+
 def needs_user_location(question: str) -> bool:
     """Return True if the question relies on the user's location and doesn't already name one."""
     t = question.lower().strip()
@@ -82,23 +172,22 @@ def needs_user_location(question: str) -> bool:
         return True
 
     if any(re.search(pat, t, re.IGNORECASE) for pat in IMPLIED_LOCAL_PATTERNS):
-        # Check if user already specified a concrete place (e.g. "in Kalimpong", "for Nashik")
-        match = re.search(r"\b(?:in|at|near|around|for)\s+([a-zA-Z][a-zA-Z\s,.-]{2,40})$", t.rstrip("?!. "))
-        if match:
-            candidate_words = [w.strip("., ") for w in match.group(1).split() if w.strip("., ")]
-            if any(w not in NON_LOCATION_IN_WORDS and w not in {"my", "our", "the", "a", "an", "this"} for w in candidate_words):
-                return False
-        return True
+        return not _has_named_place(t, allow_for_non_state=True)
+
+    if re.search(SCHEME_ENTITY_PATTERN, t, re.IGNORECASE) and re.search(SCHEME_ACTION_PATTERN, t, re.IGNORECASE):
+        return not _has_named_place(t, allow_for_non_state=False)
 
     return False
 
 
 def is_valid_location_reply(text: str) -> bool:
-    """Guard against saving a new question, greeting, or long prose as a location."""
+    """Guard against saving a new question, greeting, refusal, or long prose as a location."""
     cleaned = text.strip().strip(".,!? ")
     if not cleaned or len(cleaned) < 2 or len(cleaned) > 100:
         return False
     if "?" in text:
+        return False
+    if is_location_declined(cleaned):
         return False
     lowered = cleaned.lower()
     if lowered in GREETING_WORDS:
@@ -115,6 +204,16 @@ def is_valid_location_reply(text: str) -> bool:
     if not re.search(r"[a-zA-Z\u0900-\u097F]", cleaned) and not re.fullmatch(r"\d{6}", cleaned):
         return False
     return True
+
+
+def _decrypt_user_dict(user_dict: dict) -> dict:
+    """Return a copy of a user record with pending_question decrypted when present."""
+    if user_dict.get("pending_question") is None:
+        return user_dict
+    return {
+        **user_dict,
+        "pending_question": decrypt_text(user_dict.get("pending_question")),
+    }
 
 
 def get_or_create_user(
@@ -151,8 +250,8 @@ def get_or_create_user(
                         .where(users_table.c.user_id == user_id)
                         .values(**updates)
                     )
-                    return {**dict(row), **updates}
-                return dict(row)
+                    return _decrypt_user_dict({**dict(row), **updates})
+                return _decrypt_user_dict(dict(row))
 
             # Check if an existing user was registered by phone number previously
             if phone:
@@ -203,7 +302,7 @@ def get_or_create_user(
                             select(users_table).where(users_table.c.user_id == user_id)
                         ).mappings().fetchone()
                         if migrated_row:
-                            return dict(migrated_row)
+                            return _decrypt_user_dict(dict(migrated_row))
 
             # Create new user in onboarding state (storing WhatsApp display name if provided)
             conn.execute(
@@ -234,7 +333,7 @@ def get_or_create_user(
             exc,
         )
         cached = _FALLBACK_STATE.get(user_id, {})
-        return {
+        return _decrypt_user_dict({
             "user_id": user_id,
             "phone_number": phone,
             "name": clean_name or cached.get("name"),
@@ -243,16 +342,17 @@ def get_or_create_user(
             "onboarding_step": cached.get("onboarding_step", "completed"),
             "name_changes_count": 0,
             "pending_question": cached.get("pending_question"),
-        }
+        })
 
 
 def set_pending_location_question(user_id: str, question: str) -> None:
-    """Save the user's question while waiting for them to provide their location."""
+    """Save the user's encrypted question while waiting for them to provide their location."""
     user_id = str(user_id).strip()
+    stored_question = encrypt_text(question)
     _FALLBACK_STATE[user_id] = {
         **_FALLBACK_STATE.get(user_id, {}),
         "onboarding_step": "awaiting_location_for_query",
-        "pending_question": question,
+        "pending_question": stored_question,
     }
     try:
         with engine.begin() as conn:
@@ -261,7 +361,7 @@ def set_pending_location_question(user_id: str, question: str) -> None:
                 .where(users_table.c.user_id == user_id)
                 .values(
                     onboarding_step="awaiting_location_for_query",
-                    pending_question=question,
+                    pending_question=stored_question,
                 )
             )
     except Exception as exc:
@@ -317,6 +417,13 @@ def handle_location_update_turn(user: dict, message_text: str) -> str | None:
     user_id = user["user_id"]
 
     if step == "updating_location":
+        if is_location_declined(message_text):
+            clear_pending_location_question(user_id)
+            return (
+                "No problem! Your location was not changed. "
+                "Sharing your district or state anytime helps provide more specific and accurate local answers. "
+                "How can I help you with your farming today?"
+            )
         if is_valid_location_reply(message_text):
             cleaned_loc = save_user_location(user_id, message_text)
             user["location"] = cleaned_loc

@@ -49,6 +49,10 @@ WHATSAPP_APP_SECRET = os.getenv("WHATSAPP_APP_SECRET")
 # Admin / Operational Endpoint Auth
 ADMIN_API_KEY = os.getenv("ADMIN_API_KEY")
 
+# Application-layer Chat History Encryption
+CHAT_ENCRYPTION_KEY = os.getenv("CHAT_ENCRYPTION_KEY")
+CHAT_ENCRYPTION_REQUIRED = os.getenv("CHAT_ENCRYPTION_REQUIRED", "false").lower() in ("true", "1", "yes")
+
 CORS_ORIGINS = [
 	origin.strip()
 	for origin in os.getenv(
