@@ -247,24 +247,22 @@ _GEMINI_COOLDOWN_UNTIL: float = 0.0
 
 
 def trigger_gemini_failover() -> None:
-    """Activate Gemini circuit breaker cooldown and temporarily disable operational multimodal flags."""
+    """Activate Gemini circuit breaker cooldown during rate limits."""
     global _GEMINI_COOLDOWN_UNTIL
     import time
     _GEMINI_COOLDOWN_UNTIL = time.time() + GEMINI_FAILOVER_COOLDOWN_SECONDS
     logger.warning(
-        "Gemini rate limit or quota exceeded. Failing over to Groq for %s seconds. Multimodal flags disabled.",
+        "Gemini rate limit or quota exceeded. Failing over to Groq for %s seconds.",
         GEMINI_FAILOVER_COOLDOWN_SECONDS,
     )
     try:
         set_app_setting("gemini_circuit_breaker_active", "true")
-        set_app_setting("enable_voice_messaging", "false")
-        set_app_setting("enable_crop_image_diagnosis", "false")
     except Exception as exc:
         logger.warning("Could not persist circuit breaker status to app_settings: %s", exc)
 
 
 def check_and_recover_gemini_status() -> bool:
-    """Check if Gemini cooldown has elapsed and restore multimodal flags based on baseline config."""
+    """Check if Gemini cooldown has elapsed and reset the circuit breaker flag."""
     global _GEMINI_COOLDOWN_UNTIL
     import time
     now = time.time()
@@ -273,18 +271,11 @@ def check_and_recover_gemini_status() -> bool:
             return False  # Still in cooldown
         # Cooldown expired! Recover state
         _GEMINI_COOLDOWN_UNTIL = 0.0
-        logger.info("Gemini cooldown expired. Circuit breaker reset. Restoring multimodal flags based on config.")
+        logger.info("Gemini cooldown expired. Circuit breaker reset.")
         try:
             set_app_setting("gemini_circuit_breaker_active", "false")
-            voice_cfg = get_app_setting("config_enable_voice_messaging", default="false")
-            is_voice_cfg_on = str(voice_cfg).strip().lower() in ("true", "1", "yes", "on", "enabled")
-            set_app_setting("enable_voice_messaging", "true" if is_voice_cfg_on else "false")
-
-            img_cfg = get_app_setting("config_enable_crop_image_diagnosis", default="false")
-            is_img_cfg_on = str(img_cfg).strip().lower() in ("true", "1", "yes", "on", "enabled")
-            set_app_setting("enable_crop_image_diagnosis", "true" if is_img_cfg_on else "false")
         except Exception as exc:
-            logger.warning("Could not restore multimodal flags in app_settings after recovery: %s", exc)
+            logger.warning("Could not reset circuit breaker flag in app_settings: %s", exc)
         return True
     return True
 
@@ -293,39 +284,12 @@ def is_gemini_available() -> bool:
     """Return True if Gemini is configured, not hardcoded to Groq, and not in rate-limit cooldown."""
     if not GEMINI_API_KEY:
         return False
-    primary = get_app_setting("primary_llm_provider", default=LLM_PROVIDER).lower()
+    if (LLM_PROVIDER or "").strip().lower() == "groq":
+        return False
+    primary = (get_app_setting("primary_llm_provider", default=LLM_PROVIDER) or LLM_PROVIDER or "gemini").strip().lower()
     if primary == "groq":
         return False
     return check_and_recover_gemini_status()
-
-
-def is_voice_messaging_enabled() -> bool:
-    """Check if WhatsApp voice messaging is currently enabled and supported by the active LLM."""
-    if not is_gemini_available():
-        return False
-    val = get_app_setting("enable_voice_messaging", default="false")
-    return str(val).strip().lower() in ("true", "1", "yes", "on", "enabled")
-
-
-def is_crop_image_diagnosis_enabled() -> bool:
-    """Check if crop photo disease diagnosis is currently enabled and supported by the active LLM."""
-    if not is_gemini_available():
-        return False
-    val = get_app_setting("enable_crop_image_diagnosis", default="false")
-    return str(val).strip().lower() in ("true", "1", "yes", "on", "enabled")
-
-
-def set_multimodal_feature_config(feature: str, enabled: bool) -> None:
-    """Update baseline config for voice or image diagnosis and sync operational flag if Gemini is available."""
-    val_str = "true" if enabled else "false"
-    if feature == "voice":
-        set_app_setting("config_enable_voice_messaging", val_str)
-        if is_gemini_available():
-            set_app_setting("enable_voice_messaging", val_str)
-    elif feature in ("image", "photo"):
-        set_app_setting("config_enable_crop_image_diagnosis", val_str)
-        if is_gemini_available():
-            set_app_setting("enable_crop_image_diagnosis", val_str)
 
 
 def is_groq_fallback_enabled() -> bool:

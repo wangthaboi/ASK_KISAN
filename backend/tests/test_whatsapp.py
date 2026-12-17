@@ -172,9 +172,12 @@ def test_whatsapp_webhook_bsuid_only_user_receives_reply(monkeypatch):
     )
 
 
-def test_whatsapp_voice_message_triggers_graceful_fallback(monkeypatch):
+def test_whatsapp_voice_message_blocked_for_free_tier(monkeypatch):
+    _setup_isolated_sqlite(monkeypatch)
     mock_send = AsyncMock()
     monkeypatch.setattr("app.api.whatsapp.send_whatsapp_message", mock_send)
+    mock_download = AsyncMock()
+    monkeypatch.setattr("app.api.whatsapp.download_whatsapp_media", mock_download)
 
     payload = {
         "object": "whatsapp_business_account",
@@ -206,49 +209,72 @@ def test_whatsapp_voice_message_triggers_graceful_fallback(monkeypatch):
     response = client.post("/whatsapp/webhook", json=payload)
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
+    mock_download.assert_not_called()
     mock_send.assert_called_once()
     args, _ = mock_send.call_args
     assert args[0] == "919876543210"
-    assert "Voice messages are currently in development" in args[1]
+    assert "*Pro*" in args[1] and "*Ultra*" in args[1]
+    assert "FPO" not in args[1]
 
 
-def test_whatsapp_image_message_triggers_graceful_fallback(monkeypatch):
+def test_whatsapp_image_message_blocked_for_free_and_pro_tiers(monkeypatch):
+    test_engine = _setup_isolated_sqlite(monkeypatch)
+    from sqlalchemy import update
+    from app.database import schema
+    from app.services import user_service
+
     mock_send = AsyncMock()
     monkeypatch.setattr("app.api.whatsapp.send_whatsapp_message", mock_send)
+    mock_download = AsyncMock()
+    monkeypatch.setattr("app.api.whatsapp.download_whatsapp_media", mock_download)
 
-    payload = {
-        "object": "whatsapp_business_account",
-        "entry": [
-            {
-                "id": "123456789",
-                "changes": [
-                    {
-                        "value": {
-                            "messaging_product": "whatsapp",
-                            "messages": [
-                                {
-                                    "from": "919876543210",
-                                    "id": "wamid.image_id",
-                                    "timestamp": "1720000000",
-                                    "type": "image",
-                                    "image": {"id": "media_img_123", "caption": "spots on leaf"},
-                                }
-                            ],
-                        },
-                        "field": "messages",
-                    }
-                ],
-            }
-        ],
-    }
+    def make_image_payload(phone):
+        return {
+            "object": "whatsapp_business_account",
+            "entry": [
+                {
+                    "id": "123456789",
+                    "changes": [
+                        {
+                            "value": {
+                                "messaging_product": "whatsapp",
+                                "messages": [
+                                    {
+                                        "from": phone,
+                                        "id": f"wamid.image_{phone}",
+                                        "timestamp": "1720000000",
+                                        "type": "image",
+                                        "image": {"id": "media_img_123", "caption": "spots on leaf"},
+                                    }
+                                ],
+                            },
+                            "field": "messages",
+                        }
+                    ],
+                }
+            ],
+        }
 
-    response = client.post("/whatsapp/webhook", json=payload)
-    assert response.status_code == 200
-    assert response.json() == {"status": "ok"}
-    mock_send.assert_called_once()
-    args, _ = mock_send.call_args
-    assert args[0] == "919876543210"
-    assert "Crop photo disease diagnosis is currently under development" in args[1]
+    # 1. Free tier user blocked from image diagnosis
+    res_free = client.post("/whatsapp/webhook", json=make_image_payload("919876543210"))
+    assert res_free.status_code == 200
+    assert "*Ultra*" in mock_send.call_args[0][1]
+    assert "FPO" not in mock_send.call_args[0][1]
+
+    # 2. Pro tier user also blocked from image diagnosis (Pro only gets voice)
+    pro_phone = "919876543211"
+    user_service.get_or_create_user(pro_phone)
+    with test_engine.begin() as conn:
+        conn.execute(
+            update(schema.users_table)
+            .where(schema.users_table.c.user_id == pro_phone)
+            .values(user_type="Pro")
+        )
+    res_pro = client.post("/whatsapp/webhook", json=make_image_payload(pro_phone))
+    assert res_pro.status_code == 200
+    assert "*Ultra*" in mock_send.call_args[0][1]
+    assert "FPO" not in mock_send.call_args[0][1]
+    mock_download.assert_not_called()
 
 
 def _setup_isolated_sqlite(monkeypatch):
@@ -272,14 +298,24 @@ def _setup_isolated_sqlite(monkeypatch):
     return test_engine
 
 
-def test_whatsapp_voice_message_processing_when_enabled(monkeypatch):
+def test_whatsapp_voice_message_processing_for_pro_tier(monkeypatch):
     test_engine = _setup_isolated_sqlite(monkeypatch)
-    from sqlalchemy import select
+    from sqlalchemy import select, update
     from app.database import schema
+    from app.services import user_service
+
+    phone = "919876543210"
+    user_service.get_or_create_user(phone)
+    with test_engine.begin() as conn:
+        conn.execute(
+            update(schema.users_table)
+            .where(schema.users_table.c.user_id == phone)
+            .values(user_type="Pro")
+        )
 
     mock_send = AsyncMock()
     monkeypatch.setattr("app.api.whatsapp.send_whatsapp_message", mock_send)
-    monkeypatch.setattr("app.api.whatsapp.is_voice_messaging_enabled", lambda: True)
+    monkeypatch.setattr("app.api.whatsapp.is_gemini_available", lambda: True)
 
     mock_download = AsyncMock(return_value=(b"OGG_AUDIO", "audio/ogg; codecs=opus"))
     monkeypatch.setattr("app.api.whatsapp.download_whatsapp_media", mock_download)
@@ -303,7 +339,7 @@ def test_whatsapp_voice_message_processing_when_enabled(monkeypatch):
                             "messaging_product": "whatsapp",
                             "messages": [
                                 {
-                                    "from": "919876543210",
+                                    "from": phone,
                                     "id": "wamid.voice_active",
                                     "timestamp": "1720000000",
                                     "type": "audio",
@@ -322,7 +358,7 @@ def test_whatsapp_voice_message_processing_when_enabled(monkeypatch):
     assert response.status_code == 200
     mock_send.assert_called_once()
     args, _ = mock_send.call_args
-    assert args[0] == "919876543210"
+    assert args[0] == phone
     assert "Voice Question Heard:" in args[1]
     assert "How to grow tomatoes?" in args[1]
     assert "Tomatoes need fertile soil." in args[1]
@@ -330,22 +366,30 @@ def test_whatsapp_voice_message_processing_when_enabled(monkeypatch):
     with test_engine.connect() as conn:
         usage = conn.execute(
             select(schema.daily_token_usage_table.c.tokens_used)
-            .where(schema.daily_token_usage_table.c.user_id == "919876543210")
+            .where(schema.daily_token_usage_table.c.user_id == phone)
         ).scalar()
         assert usage == 75
 
 
 def test_whatsapp_voice_message_blocked_before_download_when_quota_exceeded(monkeypatch):
-    _setup_isolated_sqlite(monkeypatch)
+    test_engine = _setup_isolated_sqlite(monkeypatch)
+    from sqlalchemy import update
+    from app.database import schema
     from app.services import user_service, token_service
 
     phone = "919876500111"
     user_service.get_or_create_user(phone)
-    token_service.record_token_usage(phone, 10000)
+    with test_engine.begin() as conn:
+        conn.execute(
+            update(schema.users_table)
+            .where(schema.users_table.c.user_id == phone)
+            .values(user_type="Pro")
+        )
+    token_service.record_token_usage(phone, 50000)
 
     mock_send = AsyncMock()
     monkeypatch.setattr("app.api.whatsapp.send_whatsapp_message", mock_send)
-    monkeypatch.setattr("app.api.whatsapp.is_voice_messaging_enabled", lambda: True)
+    monkeypatch.setattr("app.api.whatsapp.is_gemini_available", lambda: True)
 
     mock_download = AsyncMock()
     monkeypatch.setattr("app.api.whatsapp.download_whatsapp_media", mock_download)
@@ -383,14 +427,28 @@ def test_whatsapp_voice_message_blocked_before_download_when_quota_exceeded(monk
     mock_download.assert_not_called()
     mock_transcribe.assert_not_called()
     mock_send.assert_called_once()
-    assert "daily limit of 10,000 tokens" in mock_send.call_args[0][1]
+    assert "daily limit of 50,000 tokens" in mock_send.call_args[0][1]
 
 
-def test_whatsapp_image_message_processing_when_enabled(monkeypatch):
-    _setup_isolated_sqlite(monkeypatch)
+@pytest.mark.parametrize("tier", ["Ultra", "FPOHead"])
+def test_whatsapp_image_message_processing_for_ultra_and_fpohead(monkeypatch, tier):
+    test_engine = _setup_isolated_sqlite(monkeypatch)
+    from sqlalchemy import update
+    from app.database import schema
+    from app.services import user_service
+
+    phone = f"91987654000{1 if tier == 'Ultra' else 2}"
+    user_service.get_or_create_user(phone)
+    with test_engine.begin() as conn:
+        conn.execute(
+            update(schema.users_table)
+            .where(schema.users_table.c.user_id == phone)
+            .values(user_type=tier)
+        )
+
     mock_send = AsyncMock()
     monkeypatch.setattr("app.api.whatsapp.send_whatsapp_message", mock_send)
-    monkeypatch.setattr("app.api.whatsapp.is_crop_image_diagnosis_enabled", lambda: True)
+    monkeypatch.setattr("app.api.whatsapp.is_gemini_available", lambda: True)
 
     mock_download = AsyncMock(return_value=(b"JPEG_BYTES", "image/jpeg"))
     monkeypatch.setattr("app.api.whatsapp.download_whatsapp_media", mock_download)
@@ -409,8 +467,8 @@ def test_whatsapp_image_message_processing_when_enabled(monkeypatch):
                             "messaging_product": "whatsapp",
                             "messages": [
                                 {
-                                    "from": "919876543210",
-                                    "id": "wamid.img_active",
+                                    "from": phone,
+                                    "id": f"wamid.img_{tier}",
                                     "timestamp": "1720000000",
                                     "type": "image",
                                     "image": {"id": "img_active_123", "caption": "yellow spots on leaf"},
@@ -428,10 +486,62 @@ def test_whatsapp_image_message_processing_when_enabled(monkeypatch):
     assert response.status_code == 200
     mock_send.assert_called_once()
     args, _ = mock_send.call_args
-    assert args[0] == "919876543210"
+    assert args[0] == phone
     assert "Crop: Tomato" in args[1]
     assert "Early Blight" in args[1]
     assert "Neem oil" in args[1]
+
+
+def test_whatsapp_eligible_tier_gets_temporary_fallback_when_gemini_unavailable(monkeypatch):
+    test_engine = _setup_isolated_sqlite(monkeypatch)
+    from sqlalchemy import update
+    from app.database import schema
+    from app.services import user_service
+
+    phone = "919876549999"
+    user_service.get_or_create_user(phone)
+    with test_engine.begin() as conn:
+        conn.execute(
+            update(schema.users_table)
+            .where(schema.users_table.c.user_id == phone)
+            .values(user_type="Ultra")
+        )
+
+    mock_send = AsyncMock()
+    monkeypatch.setattr("app.api.whatsapp.send_whatsapp_message", mock_send)
+    monkeypatch.setattr("app.api.whatsapp.is_gemini_available", lambda: False)
+    mock_download = AsyncMock()
+    monkeypatch.setattr("app.api.whatsapp.download_whatsapp_media", mock_download)
+
+    res = client.post(
+        "/whatsapp/webhook",
+        json={
+            "object": "whatsapp_business_account",
+            "entry": [
+                {
+                    "id": "123",
+                    "changes": [
+                        {
+                            "value": {
+                                "messages": [
+                                    {
+                                        "from": phone,
+                                        "id": "wamid.img_down",
+                                        "type": "image",
+                                        "image": {"id": "img_down_1"},
+                                    }
+                                ]
+                            },
+                            "field": "messages",
+                        }
+                    ],
+                }
+            ],
+        },
+    )
+    assert res.status_code == 200
+    mock_download.assert_not_called()
+    assert "temporarily unavailable" in mock_send.call_args[0][1].lower()
 
 
 def test_whatsapp_webhook_ignores_non_text_events():
@@ -949,14 +1059,27 @@ async def test_send_whatsapp_message_split_falls_back_when_interactive_fails(mon
 @pytest.mark.anyio
 async def test_process_inbound_voice_message_sends_interactive_buttons(monkeypatch):
     import httpx
+    from sqlalchemy import update
     from app import config
     from app.api import whatsapp
+    from app.database import schema
+    from app.services import user_service
 
-    _setup_isolated_sqlite(monkeypatch)
+    test_engine = _setup_isolated_sqlite(monkeypatch)
+    phone = "919876543210"
+    user_service.get_or_create_user(phone)
+    with test_engine.begin() as conn:
+        conn.execute(
+            update(schema.users_table)
+            .where(schema.users_table.c.user_id == phone)
+            .values(user_type="Pro")
+        )
+
     monkeypatch.setattr(config, "CHAT_ENCRYPTION_KEY", None)
     monkeypatch.setattr(config, "CHAT_ENCRYPTION_REQUIRED", False)
     monkeypatch.setattr(whatsapp, "WHATSAPP_TOKEN", "mock_token")
     monkeypatch.setattr(whatsapp, "WHATSAPP_PHONE_NUMBER_ID", "123456")
+    monkeypatch.setattr(whatsapp, "is_gemini_available", lambda: True)
     monkeypatch.setattr(
         whatsapp,
         "download_whatsapp_media",
@@ -1213,3 +1336,117 @@ def test_whatsapp_interactive_button_tap_resolves_followup_end_to_end(monkeypatc
     assert res2.status_code == 200
     assert "Which fertilizer dose is best for wheat?" in seen_prompts[1]
     assert "120 kg N per hectare" in sent[1]
+
+
+
+@pytest.mark.anyio
+async def test_whatsapp_multimodal_db_outage_fails_closed_without_upgrade_prompt(monkeypatch):
+    from sqlalchemy import create_engine
+    from app.api import whatsapp
+    from app.services import user_service
+
+    broken_engine = create_engine("sqlite:///nonexistent_dir_outage/fail.db")
+    monkeypatch.setattr(user_service, "engine", broken_engine)
+    user_service._FALLBACK_STATE.clear()
+
+    mock_send = AsyncMock()
+    monkeypatch.setattr(whatsapp, "send_whatsapp_message", mock_send)
+    mock_download = AsyncMock()
+    monkeypatch.setattr(whatsapp, "download_whatsapp_media", mock_download)
+
+    await whatsapp.process_inbound_voice_message("919876543210", "media-outage-1")
+    mock_download.assert_not_called()
+    mock_send.assert_called_once()
+    msg = mock_send.call_args[0][1]
+    assert "temporarily unable" in msg.lower()
+    assert "pro" not in msg.lower()
+
+
+def test_whatsapp_webhook_temp_user_preserves_manual_name_and_fpo_id(monkeypatch):
+    """End-to-end webhook: pre-added temp_user_001 migrates to BSUID while keeping manual name and fpo_id."""
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.pool import StaticPool
+    from app.database import db, schema
+    from app.services import user_service, token_service, history_service, query
+
+    test_engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+        echo=False,
+    )
+    monkeypatch.setattr(db, "engine", test_engine)
+    monkeypatch.setattr(schema, "engine", test_engine)
+    monkeypatch.setattr(user_service, "engine", test_engine)
+    monkeypatch.setattr(token_service, "engine", test_engine)
+    monkeypatch.setattr(history_service, "engine", test_engine)
+    schema.init_db(test_engine)
+
+    with test_engine.begin() as conn:
+        fpo_res = conn.execute(schema.fpos_table.insert().values(fpo_name="Green Valley FPO"))
+        fpo_id = fpo_res.inserted_primary_key[0]
+        conn.execute(
+            schema.users_table.insert().values(
+                user_id="temp_user_001",
+                phone_number="+919900112233",
+                name="Mahesh Gowda",
+                fpo_id=fpo_id,
+            )
+        )
+
+    monkeypatch.setattr(query, "LLM_PROVIDER", "groq")
+    monkeypatch.setattr(query, "GROQ_API_KEY", "mock_key")
+    monkeypatch.setattr(query, "execute_chat_completion", lambda msgs, temperature=0.2: ("Test reply.", 20, "groq"))
+    monkeypatch.setattr(query, "retrieve", lambda q: [])
+    monkeypatch.setattr("app.api.whatsapp.send_whatsapp_message", AsyncMock())
+
+    payload = {
+        "object": "whatsapp_business_account",
+        "entry": [
+            {
+                "id": "123",
+                "changes": [
+                    {
+                        "value": {
+                            "messaging_product": "whatsapp",
+                            "contacts": [
+                                {
+                                    "profile": {"name": "Mahesh WA Nickname"},
+                                    "user_id": "IN.BSUID_MAHESH",
+                                    "wa_id": "919900112233",
+                                }
+                            ],
+                            "messages": [
+                                {
+                                    "from": "919900112233",
+                                    "from_user_id": "IN.BSUID_MAHESH",
+                                    "id": "wamid.temp1",
+                                    "timestamp": "1720000000",
+                                    "type": "text",
+                                    "text": {"body": "How to grow ragi?"},
+                                }
+                            ],
+                        },
+                        "field": "messages",
+                    }
+                ],
+            }
+        ],
+    }
+
+    res = client.post("/whatsapp/webhook", json=payload)
+    assert res.status_code == 200
+
+    with test_engine.connect() as conn:
+        assert (
+            conn.execute(select(schema.users_table).where(schema.users_table.c.user_id == "temp_user_001")).fetchone()
+            is None
+        )
+        row = (
+            conn.execute(select(schema.users_table).where(schema.users_table.c.user_id == "IN.BSUID_MAHESH"))
+            .mappings()
+            .fetchone()
+        )
+        assert row is not None
+        assert row["name"] == "Mahesh Gowda"
+        assert row["fpo_id"] == fpo_id

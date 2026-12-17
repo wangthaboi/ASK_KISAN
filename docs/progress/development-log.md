@@ -135,3 +135,38 @@ Trigger location capture for actionable/eligibility/subsidy/listing scheme queri
 ### Status
 
 Implemented and verified. 146 backend tests passing (`cd backend && venv/bin/python -m pytest tests/ -v`).
+
+## 2026-12-10 — Tier-based multimodal access (voice & image) and global flag removal
+
+### Objective
+
+Replace global `app_settings` voice/image feature flags with code-defined plan entitlements (`Free`: none, `Pro`: voice, `Ultra` & `FPOHead`: voice + image) while retaining Gemini availability/circuit-breaker protection and avoiding extra DB schema columns.
+
+### Changes Made
+
+- Removed the 4 retired `app_settings` multimodal keys from `backend/app/database/schema.py` (evicting cache and deleting legacy keys in `init_db`), `database/seed_reference_data.sql`, and SQL cleanup migration `database/migrations/012_tier_based_multimodal.sql`.
+- Defined `TIER_MULTIMODAL_ACCESS`, `_db_fallback` outage marker, and `get_tier_multimodal_access` purely in code inside `backend/app/services/user_service.py`.
+- Removed `is_voice_messaging_enabled`, `is_crop_image_diagnosis_enabled`, `set_multimodal_feature_config`, and legacy flag mutations from `backend/app/services/query.py` while keeping `is_gemini_available` (aligned with `LLM_PROVIDER` precedence) and `gemini_circuit_breaker_active`.
+- Added `_ensure_multimodal_access` in `backend/app/api/whatsapp.py` to fail closed on DB outage and enforce tier entitlement, Gemini availability, and daily token quota before downloading audio or image media, updating plan-upgrade and temporary-unavailable fallback replies.
+- Rewrote `backend/tests/test_multimodal_failover.py` and updated `backend/tests/test_whatsapp.py` for code-defined tier access, legacy `app_settings` cleanup, `LLM_PROVIDER` precedence, and DB-outage handling, and updated `docs/database/schema.md` and `docs/progress/`.
+
+### Status
+
+Implemented and verified. 150 backend tests passing (`cd backend && venv/bin/python -m pytest tests/ -v`).
+
+## 2026-12-17 — Normalized `fpos` schema and manual user name preservation
+
+### Objective
+
+Ensure manually pre-registered `users.name` values (e.g., rows seeded with placeholder IDs like `temp_user_001`) are never overwritten by WhatsApp webhook profile names during phone-to-BSUID migration, and add an `fpos` table with nullable `users.fpo_id` FK.
+
+### Changes Made
+
+- Updated `backend/app/database/schema.py`: added `fpos_table`, nullable `users_table.c.fpo_id` (`REFERENCES fpos.fpo_id ON DELETE SET NULL`, indexed), and `init_db()` backwards-compatible `fpo_id` column migration.
+- Created `database/migrations/013_fpos_and_user_fpo_id.sql` (idempotent Supabase PostgreSQL DDL for `fpos`, `users.fpo_id`, and `idx_users_fpo_id`; pending Supabase execution).
+- Updated `backend/app/services/user_service.py`: added `_phone_lookup_candidates` for indexed `IN (...)` matching across common phone formats (`91...`, `+91...`, `10-digit`, spaced/hyphenated), ensured non-blank `name` is preserved permanently across direct lookup, BSUID migration, and DB fallback, and propagated `fpo_id` during BSUID migration.
+- Added unit and end-to-end webhook tests in `backend/tests/test_users_and_history.py` and `backend/tests/test_whatsapp.py`, plus `docs/database/schema.md`, `docs/adr/003-fpos-table-and-manual-user-identity.md`, and `docs/progress/`.
+
+### Status
+
+Implemented and verified. 160 backend tests passing (`cd backend && venv/bin/python -m pytest tests/ -v`). Migration `013_fpos_and_user_fpo_id.sql` ready for Supabase SQL Editor execution.

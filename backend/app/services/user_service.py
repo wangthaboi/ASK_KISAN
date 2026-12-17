@@ -216,6 +216,52 @@ def _decrypt_user_dict(user_dict: dict) -> dict:
     }
 
 
+def _phone_lookup_candidates(phone_number: str | None) -> list[str]:
+    """Return normalized exact-match phone candidates for indexed DB lookup."""
+    if not phone_number:
+        return []
+    raw = str(phone_number).strip()
+    if not raw:
+        return []
+
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: str) -> None:
+        if val and val not in seen:
+            seen.add(val)
+            candidates.append(val)
+
+    _add(raw)
+    digits = re.sub(r"\D", "", raw)
+    if digits:
+        _add(digits)
+        _add(f"+{digits}")
+        local: str | None = None
+        if len(digits) == 12 and digits.startswith("91"):
+            local = digits[2:]
+        elif len(digits) == 10:
+            local = digits
+            _add(f"91{local}")
+            _add(f"+91{local}")
+        elif len(digits) == 11 and digits.startswith("0"):
+            local = digits[1:]
+            _add(f"91{local}")
+            _add(f"+91{local}")
+
+        if local:
+            _add(local)
+            _add(f"0{local}")
+            for sep in (" ", "-"):
+                _add(f"+91{sep}{local}")
+                _add(f"+91{sep}{local[:5]}{sep}{local[5:]}")
+                _add(f"91{sep}{local}")
+                _add(f"91{sep}{local[:5]}{sep}{local[5:]}")
+                _add(f"{local[:5]}{sep}{local[5:]}")
+
+    return candidates
+
+
 def get_or_create_user(
     user_id: str,
     phone_number: str | None = None,
@@ -226,7 +272,8 @@ def get_or_create_user(
     If user_id is not found, but phone_number is provided and matches an existing
     user_id or phone_number, migrate that user record to the new user_id (BSUID)
     without duplicating user records. If display_name is provided and the user's
-    stored name is empty, populate it automatically.
+    stored name is empty, populate it automatically without overwriting any
+    existing non-blank name.
     """
     user_id = str(user_id).strip()
     phone = str(phone_number).strip() if phone_number else None
@@ -254,12 +301,13 @@ def get_or_create_user(
                 return _decrypt_user_dict(dict(row))
 
             # Check if an existing user was registered by phone number previously
-            if phone:
+            phone_candidates = _phone_lookup_candidates(phone)
+            if phone_candidates:
                 existing_phone_user = conn.execute(
                     select(users_table).where(
                         or_(
-                            users_table.c.user_id == phone,
-                            users_table.c.phone_number == phone,
+                            users_table.c.user_id.in_(phone_candidates),
+                            users_table.c.phone_number.in_(phone_candidates),
                         )
                     )
                 ).mappings().fetchone()
@@ -267,15 +315,16 @@ def get_or_create_user(
                 if existing_phone_user:
                     old_id = existing_phone_user["user_id"]
                     if old_id != user_id:
-                        # Migrate existing user record to new BSUID
-                        # 1. Insert new row with new user_id copying all attributes
-                        resolved_name = existing_phone_user.get("name") or clean_name
+                        # Migrate existing user record to new BSUID while preserving manual attributes
+                        existing_name = existing_phone_user.get("name")
+                        resolved_name = existing_name if (existing_name or "").strip() else clean_name
                         conn.execute(
                             users_table.insert().values(
                                 user_id=user_id,
                                 phone_number=phone,
                                 name=resolved_name,
                                 location=existing_phone_user.get("location"),
+                                fpo_id=existing_phone_user.get("fpo_id"),
                                 user_type=existing_phone_user.get("user_type", "Free"),
                                 onboarding_step=existing_phone_user.get("onboarding_step", "ask_name"),
                                 name_changes_count=existing_phone_user.get("name_changes_count", 0),
@@ -320,6 +369,7 @@ def get_or_create_user(
                 "phone_number": phone,
                 "name": clean_name,
                 "location": None,
+                "fpo_id": None,
                 "user_type": "Free",
                 "onboarding_step": "ask_name",
                 "name_changes_count": 0,
@@ -333,15 +383,19 @@ def get_or_create_user(
             exc,
         )
         cached = _FALLBACK_STATE.get(user_id, {})
+        cached_name = cached.get("name")
+        resolved_fallback_name = cached_name if (cached_name or "").strip() else clean_name
         return _decrypt_user_dict({
             "user_id": user_id,
             "phone_number": phone,
-            "name": clean_name or cached.get("name"),
+            "name": resolved_fallback_name,
             "location": cached.get("location"),
+            "fpo_id": cached.get("fpo_id"),
             "user_type": "Free",
             "onboarding_step": cached.get("onboarding_step", "completed"),
             "name_changes_count": 0,
             "pending_question": cached.get("pending_question"),
+            "_db_fallback": True,
         })
 
 
@@ -595,6 +649,19 @@ def handle_onboarding_turn(user: dict, message_text: str) -> str | None:
 
         # Normal query processing
         return None
+
+
+TIER_MULTIMODAL_ACCESS: dict[str, tuple[bool, bool]] = {
+    "Free": (False, False),
+    "Pro": (True, False),
+    "Ultra": (True, True),
+    "FPOHead": (True, True),
+}
+
+
+def get_tier_multimodal_access(user_type: str = "Free") -> tuple[bool, bool]:
+    """Return (allow_voice, allow_image) permissions configured in code for a user tier."""
+    return TIER_MULTIMODAL_ACCESS.get(user_type, (False, False))
 
 
 def get_user_tier_history_limit(user_type: str = "Free") -> int:

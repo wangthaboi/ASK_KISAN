@@ -6,7 +6,7 @@ import hashlib
 import hmac
 import logging
 import re
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Query, Request, Response
@@ -21,8 +21,7 @@ from app.config import (
 from app.services.query import (
     answer_question,
     extract_followup_questions,
-    is_crop_image_diagnosis_enabled,
-    is_voice_messaging_enabled,
+    is_gemini_available,
     normalize_whatsapp_formatting,
 )
 from app.services.whatsapp_media import download_whatsapp_media
@@ -30,7 +29,7 @@ from app.services.multimodal_service import (
     transcribe_audio_with_gemini,
     diagnose_crop_image_with_gemini,
 )
-from app.services.user_service import get_or_create_user
+from app.services.user_service import get_or_create_user, get_tier_multimodal_access
 from app.services.token_service import (
     check_daily_quota,
     record_token_usage,
@@ -357,6 +356,73 @@ async def process_inbound_message(
         await send_whatsapp_message(reply_target, fallback)
 
 
+_MULTIMODAL_TIER_MESSAGES = {
+    "voice": (
+        "Namaste! 🙏 Voice messages are available on our *Pro* and *Ultra* plans.\n\n"
+        "For now, please type your agricultural question as a text message, and ASK_KISAN "
+        "will assist you immediately!"
+    ),
+    "image": (
+        "Namaste! 🙏 Crop photo disease diagnosis is available on our *Ultra* plan.\n\n"
+        "For now, please describe the symptoms you see on your crop in words "
+        "(such as leaf color, spots, or insects), and ASK_KISAN will provide treatment advice!"
+    ),
+}
+
+_MULTIMODAL_UNAVAILABLE_MESSAGES = {
+    "voice": (
+        "Namaste! 🙏 Voice messaging is temporarily unavailable while our primary AI service recovers.\n\n"
+        "For now, please type your agricultural question as a text message, and ASK_KISAN "
+        "will assist you immediately!"
+    ),
+    "image": (
+        "Namaste! 🙏 Crop photo disease diagnosis is temporarily unavailable while our primary AI service recovers.\n\n"
+        "For now, please describe the symptoms you see on your crop in words, and ASK_KISAN will help!"
+    ),
+}
+
+
+async def _ensure_multimodal_access(
+    reply_target: str,
+    effective_user_id: str,
+    feature: Literal["voice", "image"],
+    phone_number: str | None = None,
+    display_name: str | None = None,
+) -> dict[str, Any] | None:
+    """Verify tier permission, Gemini availability, and daily token quota before downloading media."""
+    if feature not in ("voice", "image"):
+        raise ValueError(f"Unsupported multimodal feature: {feature}")
+
+    extra_kwargs = {"display_name": display_name} if display_name else {}
+    user = get_or_create_user(effective_user_id, phone_number=phone_number, **extra_kwargs)
+    if user.get("_db_fallback"):
+        await send_whatsapp_message(reply_target, get_quota_unavailable_message(user.get("name")))
+        return None
+
+    user_type = user.get("user_type") or "Free"
+    allow_voice, allow_image = get_tier_multimodal_access(user_type)
+    is_allowed = allow_voice if feature == "voice" else allow_image
+    if not is_allowed:
+        await send_whatsapp_message(reply_target, _MULTIMODAL_TIER_MESSAGES[feature])
+        return None
+
+    if not is_gemini_available():
+        await send_whatsapp_message(reply_target, _MULTIMODAL_UNAVAILABLE_MESSAGES[feature])
+        return None
+
+    has_quota, tokens_used_today, daily_limit = check_daily_quota(effective_user_id, user_type)
+    if not has_quota:
+        quota_msg = (
+            get_quota_unavailable_message(user.get("name"))
+            if tokens_used_today < 0
+            else get_quota_exceeded_message(user.get("name"), user_type, daily_limit)
+        )
+        await send_whatsapp_message(reply_target, quota_msg)
+        return None
+
+    return user
+
+
 async def process_inbound_voice_message(
     reply_target: str,
     media_id: str,
@@ -368,17 +434,14 @@ async def process_inbound_voice_message(
     try:
         effective_user_id = user_id or reply_target
         extra_kwargs = {"display_name": display_name} if display_name else {}
-        # Check quota before downloading media or invoking Gemini transcription
-        user = get_or_create_user(effective_user_id, phone_number=phone_number, **extra_kwargs)
-        user_type = user.get("user_type", "Free")
-        has_quota, tokens_used_today, daily_limit = check_daily_quota(effective_user_id, user_type)
-        if not has_quota:
-            quota_msg = (
-                get_quota_unavailable_message(user.get("name"))
-                if tokens_used_today < 0
-                else get_quota_exceeded_message(user.get("name"), user_type, daily_limit)
-            )
-            await send_whatsapp_message(reply_target, quota_msg)
+        user = await _ensure_multimodal_access(
+            reply_target,
+            effective_user_id,
+            "voice",
+            phone_number=phone_number,
+            display_name=display_name,
+        )
+        if not user:
             return
 
         # 1. Download audio file from Meta
@@ -433,18 +496,14 @@ async def process_inbound_image_message(
     """Download crop photo, compress, diagnose with Gemini Vision, and reply."""
     try:
         effective_user_id = user_id or reply_target
-        # Check quota first
-        extra_kwargs = {"display_name": display_name} if display_name else {}
-        user = get_or_create_user(effective_user_id, phone_number=phone_number, **extra_kwargs)
-        user_type = user.get("user_type", "Free")
-        has_quota, tokens_used_today, daily_limit = check_daily_quota(effective_user_id, user_type)
-        if not has_quota:
-            quota_msg = (
-                get_quota_unavailable_message(user.get("name"))
-                if tokens_used_today < 0
-                else get_quota_exceeded_message(user.get("name"), user_type, daily_limit)
-            )
-            await send_whatsapp_message(reply_target, quota_msg)
+        user = await _ensure_multimodal_access(
+            reply_target,
+            effective_user_id,
+            "image",
+            phone_number=phone_number,
+            display_name=display_name,
+        )
+        if not user:
             return
 
         # 1. Download image from Meta
@@ -581,63 +640,46 @@ async def receive_webhook(
                         )
 
                 elif msg_type in ("audio", "voice"):
-                    if not is_voice_messaging_enabled():
-                        if sender_display_name:
-                            background_tasks.add_task(
-                                sync_whatsapp_user_profile,
-                                effective_user_id,
-                                phone_number=sender_phone,
-                                display_name=sender_display_name,
-                            )
-                        voice_fallback = (
-                            "Namaste! 🙏 Voice messages are currently in development and will soon support "
-                            "local language voice questions.\n\n"
-                            "For now, please type your agricultural question as a text message, and ASK_KISAN "
-                            "will assist you immediately!"
+                    audio_obj = message.get("audio", {}) or message.get("voice", {})
+                    media_id = audio_obj.get("id")
+                    if media_id:
+                        background_tasks.add_task(
+                            process_inbound_voice_message,
+                            reply_target,
+                            media_id,
+                            user_id=effective_user_id,
+                            phone_number=sender_phone,
+                            **display_name_kwargs,
                         )
-                        background_tasks.add_task(send_whatsapp_message, reply_target, voice_fallback)
-                    else:
-                        audio_obj = message.get("audio", {}) or message.get("voice", {})
-                        media_id = audio_obj.get("id")
-                        if media_id:
-                            background_tasks.add_task(
-                                process_inbound_voice_message,
-                                reply_target,
-                                media_id,
-                                user_id=effective_user_id,
-                                phone_number=sender_phone,
-                                **display_name_kwargs,
-                            )
+                    elif sender_display_name:
+                        background_tasks.add_task(
+                            sync_whatsapp_user_profile,
+                            effective_user_id,
+                            phone_number=sender_phone,
+                            display_name=sender_display_name,
+                        )
 
                 elif msg_type == "image":
-                    if not is_crop_image_diagnosis_enabled():
-                        if sender_display_name:
-                            background_tasks.add_task(
-                                sync_whatsapp_user_profile,
-                                effective_user_id,
-                                phone_number=sender_phone,
-                                display_name=sender_display_name,
-                            )
-                        image_fallback = (
-                            "Namaste! 🙏 Crop photo disease diagnosis is currently under development.\n\n"
-                            "For now, please describe the symptoms you see on your crop in words "
-                            "(such as leaf color, spots, or insects), and ASK_KISAN will provide treatment advice!"
+                    image_obj = message.get("image", {})
+                    media_id = image_obj.get("id")
+                    caption = image_obj.get("caption")
+                    if media_id:
+                        background_tasks.add_task(
+                            process_inbound_image_message,
+                            reply_target,
+                            media_id,
+                            caption=caption,
+                            user_id=effective_user_id,
+                            phone_number=sender_phone,
+                            **display_name_kwargs,
                         )
-                        background_tasks.add_task(send_whatsapp_message, reply_target, image_fallback)
-                    else:
-                        image_obj = message.get("image", {})
-                        media_id = image_obj.get("id")
-                        caption = image_obj.get("caption")
-                        if media_id:
-                            background_tasks.add_task(
-                                process_inbound_image_message,
-                                reply_target,
-                                media_id,
-                                caption=caption,
-                                user_id=effective_user_id,
-                                phone_number=sender_phone,
-                                **display_name_kwargs,
-                            )
+                    elif sender_display_name:
+                        background_tasks.add_task(
+                            sync_whatsapp_user_profile,
+                            effective_user_id,
+                            phone_number=sender_phone,
+                            display_name=sender_display_name,
+                        )
 
                 elif msg_type in ("document", "video", "location", "contacts"):
                     if sender_display_name or msg_type == "contacts":

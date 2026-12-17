@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 
 from sqlalchemy import (
+    Boolean,
     Column,
     Date,
     DateTime,
@@ -17,12 +18,27 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
     select,
+    text,
 )
 from app.database.db import engine
 
 logger = logging.getLogger(__name__)
 
 metadata = MetaData()
+
+fpos_table = Table(
+    "fpos",
+    metadata,
+    Column("fpo_id", Integer, primary_key=True, autoincrement=True),
+    Column("fpo_name", String(255), nullable=False),
+    Column("fpo_code", String(64), unique=True, nullable=True),
+    Column("district", String(100), nullable=True),
+    Column("state", String(100), nullable=True),
+    Column("contact_phone", String(32), nullable=True),
+    Column("is_active", Boolean, nullable=False, server_default=text("true")),
+    Column("created_at", DateTime, server_default=func.now()),
+    Column("updated_at", DateTime, server_default=func.now(), onupdate=func.now()),
+)
 
 users_table = Table(
     "users",
@@ -31,6 +47,7 @@ users_table = Table(
     Column("phone_number", String(32), nullable=True, index=True),
     Column("name", String(255), nullable=True),
     Column("location", String(255), nullable=True),
+    Column("fpo_id", Integer, ForeignKey("fpos.fpo_id", ondelete="SET NULL"), nullable=True, index=True),
     Column("user_type", String(50), nullable=False, server_default="Free"),
     Column("onboarding_step", String(50), nullable=False, server_default="ask_name"),
     Column("name_changes_count", Integer, nullable=False, server_default="0"),
@@ -102,31 +119,18 @@ DEFAULT_SETTINGS = [
         "description": "Primary LLM provider to use for chat and advisories (gemini or groq)",
     },
     {
-        "key": "enable_voice_messaging",
-        "value": "false",
-        "description": "Operational status of WhatsApp voice/audio message processing",
-    },
-    {
-        "key": "config_enable_voice_messaging",
-        "value": "false",
-        "description": "Admin configured baseline for voice processing (persists across failovers)",
-    },
-    {
-        "key": "enable_crop_image_diagnosis",
-        "value": "false",
-        "description": "Operational status of crop photo disease diagnosis",
-    },
-    {
-        "key": "config_enable_crop_image_diagnosis",
-        "value": "false",
-        "description": "Admin configured baseline for crop photo diagnosis",
-    },
-    {
         "key": "gemini_circuit_breaker_active",
         "value": "false",
         "description": "Flag indicating active failover status due to Gemini rate limits",
     },
 ]
+
+OBSOLETE_SETTING_KEYS = (
+    "enable_voice_messaging",
+    "config_enable_voice_messaging",
+    "enable_crop_image_diagnosis",
+    "config_enable_crop_image_diagnosis",
+)
 
 _SETTINGS_CACHE: dict[str, tuple[str, float]] = {}
 CACHE_TTL_SECONDS = 30.0
@@ -228,6 +232,12 @@ def init_db(target_engine=None):
             if "pending_question" not in existing_cols:
                 with eng.begin() as conn:
                     conn.execute(text("ALTER TABLE users ADD COLUMN pending_question TEXT"))
+            if "fpo_id" not in existing_cols:
+                with eng.begin() as conn:
+                    conn.execute(
+                        text("ALTER TABLE users ADD COLUMN fpo_id INTEGER REFERENCES fpos(fpo_id) ON DELETE SET NULL")
+                    )
+                    conn.execute(text("CREATE INDEX IF NOT EXISTS idx_users_fpo_id ON users(fpo_id)"))
     except Exception as exc:
         logger.warning("Could not verify/migrate users table columns: %s", exc)
 
@@ -240,8 +250,13 @@ def init_db(target_engine=None):
             if not existing:
                 conn.execute(user_tiers_table.insert().values(**tier))
 
-    # Seed default settings if not present
+    # Seed default settings if not present and remove retired multimodal flags
     with eng.begin() as conn:
+        conn.execute(
+            app_settings_table.delete().where(app_settings_table.c.key.in_(OBSOLETE_SETTING_KEYS))
+        )
+        for obsolete_key in OBSOLETE_SETTING_KEYS:
+            _SETTINGS_CACHE.pop(obsolete_key, None)
         for setting in DEFAULT_SETTINGS:
             existing = conn.execute(
                 select(app_settings_table).where(app_settings_table.c.key == setting["key"])

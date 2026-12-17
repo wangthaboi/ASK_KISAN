@@ -834,3 +834,181 @@ def test_followup_option_tap_triggers_location_capture_when_location_missing(mon
     r3, _ = query.answer_question("Nashik, Maharashtra", "en", user_id=uid)
     assert "Nashik" in r3
     assert "How do I apply for PM-KISAN?" in captured[1]
+
+
+def test_fpos_table_and_users_fpo_id_foreign_key_and_init_db_migration():
+    """Verify fpos table, users.fpo_id FK (ON DELETE SET NULL), and init_db backfill on legacy users table."""
+    from sqlalchemy import create_engine, inspect, select, text
+    from sqlalchemy.pool import StaticPool
+    from app.database import schema
+
+    # 1. Verify fpos_table and users.fpo_id exist on freshly initialized DB
+    with schema.engine.begin() as conn:
+        conn.execute(text("PRAGMA foreign_keys=ON"))
+        res = conn.execute(
+            schema.fpos_table.insert().values(
+                fpo_name="Sahyadri Farmers Producer Co",
+                fpo_code="FPO-MH-001",
+                district="Nashik",
+                state="Maharashtra",
+                contact_phone="919800001111",
+            )
+        )
+        fpo_id = res.inserted_primary_key[0]
+        conn.execute(
+            schema.users_table.insert().values(
+                user_id="temp_user_001",
+                phone_number="919876543210",
+                name="Ramesh Patil",
+                fpo_id=fpo_id,
+            )
+        )
+        user_row = conn.execute(
+            select(schema.users_table).where(schema.users_table.c.user_id == "temp_user_001")
+        ).mappings().fetchone()
+        assert user_row["fpo_id"] == fpo_id
+
+        # Deleting FPO sets users.fpo_id to NULL instead of deleting the user
+        conn.execute(schema.fpos_table.delete().where(schema.fpos_table.c.fpo_id == fpo_id))
+        user_after = conn.execute(
+            select(schema.users_table).where(schema.users_table.c.user_id == "temp_user_001")
+        ).mappings().fetchone()
+        assert user_after is not None
+        assert user_after["fpo_id"] is None
+
+    # 2. Verify init_db() adds fpo_id to a legacy users table missing the column
+    legacy_engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    with legacy_engine.begin() as conn:
+        conn.execute(
+            text(
+                "CREATE TABLE users ("
+                "user_id VARCHAR(128) PRIMARY KEY, "
+                "phone_number VARCHAR(32), "
+                "name VARCHAR(255), "
+                "location VARCHAR(255), "
+                "user_type VARCHAR(50) NOT NULL DEFAULT 'Free', "
+                "onboarding_step VARCHAR(50) NOT NULL DEFAULT 'ask_name', "
+                "name_changes_count INTEGER NOT NULL DEFAULT 0, "
+                "pending_question TEXT)"
+            )
+        )
+        conn.execute(text("INSERT INTO users (user_id, name) VALUES ('legacy_1', 'Asha')"))
+
+    schema.init_db(legacy_engine)
+    # Repeat call must remain idempotent and preserve existing rows + index
+    schema.init_db(legacy_engine)
+    inspector = inspect(legacy_engine)
+    assert inspector.has_table("fpos")
+    cols = {col["name"] for col in inspector.get_columns("users")}
+    assert "fpo_id" in cols
+    indexes = {idx["name"] for idx in inspector.get_indexes("users")}
+    assert "idx_users_fpo_id" in indexes
+    with legacy_engine.connect() as conn:
+        legacy_row = conn.execute(
+            text("SELECT user_id, name, fpo_id FROM users WHERE user_id = 'legacy_1'")
+        ).mappings().fetchone()
+        assert legacy_row is not None
+        assert legacy_row["name"] == "Asha"
+        assert legacy_row["fpo_id"] is None
+
+
+def test_phone_lookup_candidates_normalizes_indian_and_formatted_numbers():
+    assert user_service._phone_lookup_candidates(None) == []
+    assert user_service._phone_lookup_candidates("   ") == []
+    candidates = user_service._phone_lookup_candidates("+91 98765-43210")
+    assert "919876543210" in candidates
+    assert "+919876543210" in candidates
+    assert "9876543210" in candidates
+
+
+@pytest.mark.parametrize(
+    "manual_phone",
+    [
+        "919876543210",
+        "+919876543210",
+        "9876543210",
+        "+91 98765 43210",
+        "+91-9876543210",
+        "98765-43210",
+    ],
+)
+def test_temp_user_migration_preserves_manual_name_and_fpo_across_phone_formats(manual_phone):
+    """Manual temp_user_001 rows migrate to BSUID by phone without overwriting manual name or dropping fpo_id."""
+    from sqlalchemy import select
+    from app.database import schema, db
+
+    with db.engine.begin() as conn:
+        fpo_res = conn.execute(
+            schema.fpos_table.insert().values(fpo_name="Kisan Ekta FPO", state="Gujarat")
+        )
+        fpo_id = fpo_res.inserted_primary_key[0]
+        conn.execute(
+            schema.users_table.insert().values(
+                user_id="temp_user_001",
+                phone_number=manual_phone,
+                name="Ramesh Patel",
+                fpo_id=fpo_id,
+                user_type="Pro",
+                onboarding_step="completed",
+            )
+        )
+
+    bsuid = "IN.BSUID_TEMP_MIGRATE_1"
+    migrated = user_service.get_or_create_user(
+        user_id=bsuid,
+        phone_number="919876543210",
+        display_name="WhatsApp Nickname",
+    )
+    assert migrated["user_id"] == bsuid
+    assert migrated["phone_number"] == "919876543210"
+    assert migrated["name"] == "Ramesh Patel"
+    assert migrated["fpo_id"] == fpo_id
+    assert migrated["user_type"] == "Pro"
+
+    with db.engine.connect() as conn:
+        assert (
+            conn.execute(select(schema.users_table).where(schema.users_table.c.user_id == "temp_user_001")).fetchone()
+            is None
+        )
+        row = conn.execute(select(schema.users_table).where(schema.users_table.c.user_id == bsuid)).mappings().fetchone()
+        assert row["name"] == "Ramesh Patel"
+        assert row["fpo_id"] == fpo_id
+
+
+def test_temp_user_blank_name_uses_whatsapp_display_name_and_fallback_preserves_cached(monkeypatch):
+    """Whitespace-only manual name gets populated by display_name; DB fallback keeps cached non-blank name."""
+    from app.database import schema, db
+
+    with db.engine.begin() as conn:
+        conn.execute(
+            schema.users_table.insert().values(
+                user_id="temp_user_blank",
+                phone_number="919811112222",
+                name="   ",
+            )
+        )
+
+    migrated = user_service.get_or_create_user(
+        user_id="IN.BSUID_BLANK",
+        phone_number="919811112222",
+        display_name="Sita Devi",
+    )
+    assert migrated["name"] == "Sita Devi"
+
+    # Simulate DB outage fallback preferring existing cached name over incoming display_name
+    user_service._FALLBACK_STATE["IN.FALLBACK"] = {"name": "Manual Cached Name"}
+    broken_engine = MagicMock()
+    broken_engine.begin.side_effect = Exception("DB down")
+    monkeypatch.setattr(user_service, "engine", broken_engine)
+
+    fallback_user = user_service.get_or_create_user(
+        user_id="IN.FALLBACK",
+        phone_number="919800000000",
+        display_name="WA Override Attempt",
+    )
+    assert fallback_user["name"] == "Manual Cached Name"
+    user_service._FALLBACK_STATE.pop("IN.FALLBACK", None)
