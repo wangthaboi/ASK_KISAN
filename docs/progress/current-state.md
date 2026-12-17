@@ -3,7 +3,10 @@
 ## Implemented
 
 - Python FastAPI service with root, health, version, and database table-listing endpoints.
-- Public `POST /query` endpoint with bounded anonymous request validation, source identifiers, and SlowAPI rate limiting.
+- Public `POST /query` endpoint with bounded anonymous request validation, source identifiers, `session_id`-scoped follow-up option resolution (`web_chat_history`), and SlowAPI rate limiting.
+- WhatsApp Cloud API integration (`POST /whatsapp/webhook`) supporting text, interactive follow-up Reply Buttons (`Option 1` / `Option 2`, automatic split above 1,024 chars, plain-text fallback, and inbound `interactive` tap resolution), contextual location capture (including actionable scheme queries, subtle missing-location follow-up nudges, and graceful location-refusal answering), tier-gated multimodal analysis (`Free`: text only; `Pro`: voice; `Ultra` & `FPOHead`: voice + crop photo diagnosis, guarded by Gemini availability and daily token quotas), and manual user pre-registration (`temp_user_*` → BSUID migration via indexed phone lookup preserving non-blank manual `name` and `fpo_id`).
+- Normalized `fpos` directory table and nullable `users.fpo_id` foreign key (`ON DELETE SET NULL`, `idx_users_fpo_id`) in `backend/app/database/schema.py` with pending Supabase migration `database/migrations/013_fpos_and_user_fpo_id.sql`.
+- Application-layer chat encryption (`crypto_service.py`) encrypting `chat_history.content`, `web_chat_history.content`, and `users.pending_question` (`enc:v1:` via `MultiFernet`) when `CHAT_ENCRYPTION_KEY` is configured, with `CHAT_ENCRYPTION_REQUIRED` fail-closed support.
 - MySQL connection construction from `.env` through SQLAlchemy.
 - Terminal OpenAI chat script and embedding-generation script.
 - Embedding script logic that expects `vector_embeddings` fields `id`, `content`, and `vector`.

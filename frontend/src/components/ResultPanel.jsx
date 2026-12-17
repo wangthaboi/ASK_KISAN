@@ -1,6 +1,24 @@
+import { Fragment } from 'react'
+import { splitAnswerParagraphs } from '../utils/formatAnswer'
+
 function AnswerText({ answer }) {
-  return answer.split(/\n{2,}/).map((paragraph, index) => (
-    <p key={`${paragraph}-${index}`} className="leading-7 text-ink/85">{paragraph}</p>
+  return splitAnswerParagraphs(answer).map((lines, paragraphIndex) => (
+    <p key={`p-${paragraphIndex}`} className="leading-7 text-ink/85">
+      {lines.map((segments, lineIndex) => (
+        <Fragment key={`l-${paragraphIndex}-${lineIndex}`}>
+          {lineIndex > 0 && <br />}
+          {segments.map((segment, segmentIndex) =>
+            segment.bold ? (
+              <strong key={`s-${paragraphIndex}-${lineIndex}-${segmentIndex}`} className="font-semibold text-ink">
+                {segment.text}
+              </strong>
+            ) : (
+              segment.text
+            )
+          )}
+        </Fragment>
+      ))}
+    </p>
   ))
 }
 

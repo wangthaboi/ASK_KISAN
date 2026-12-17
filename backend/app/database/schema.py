@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import logging
+
 from sqlalchemy import (
+    Boolean,
     Column,
     Date,
     DateTime,
@@ -15,10 +18,27 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
     select,
+    text,
 )
 from app.database.db import engine
 
+logger = logging.getLogger(__name__)
+
 metadata = MetaData()
+
+fpos_table = Table(
+    "fpos",
+    metadata,
+    Column("fpo_id", Integer, primary_key=True, autoincrement=True),
+    Column("fpo_name", String(255), nullable=False),
+    Column("fpo_code", String(64), unique=True, nullable=True),
+    Column("district", String(100), nullable=True),
+    Column("state", String(100), nullable=True),
+    Column("contact_phone", String(32), nullable=True),
+    Column("is_active", Boolean, nullable=False, server_default=text("true")),
+    Column("created_at", DateTime, server_default=func.now()),
+    Column("updated_at", DateTime, server_default=func.now(), onupdate=func.now()),
+)
 
 users_table = Table(
     "users",
@@ -27,9 +47,11 @@ users_table = Table(
     Column("phone_number", String(32), nullable=True, index=True),
     Column("name", String(255), nullable=True),
     Column("location", String(255), nullable=True),
+    Column("fpo_id", Integer, ForeignKey("fpos.fpo_id", ondelete="SET NULL"), nullable=True, index=True),
     Column("user_type", String(50), nullable=False, server_default="Free"),
     Column("onboarding_step", String(50), nullable=False, server_default="ask_name"),
     Column("name_changes_count", Integer, nullable=False, server_default="0"),
+    Column("pending_question", Text, nullable=True),
     Column("created_at", DateTime, server_default=func.now()),
     Column("updated_at", DateTime, server_default=func.now(), onupdate=func.now()),
 )
@@ -66,6 +88,101 @@ chat_history_table = Table(
     Column("created_at", DateTime, server_default=func.now()),
 )
 
+web_chat_history_table = Table(
+    "web_chat_history",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("session_id", String(128), nullable=False, index=True),
+    Column("role", String(20), nullable=False),
+    Column("content", Text, nullable=False),
+    Column("created_at", DateTime, server_default=func.now()),
+)
+
+app_settings_table = Table(
+    "app_settings",
+    metadata,
+    Column("key", String(64), primary_key=True),
+    Column("value", String(255), nullable=False),
+    Column("description", Text, nullable=True),
+    Column("updated_at", DateTime, server_default=func.now(), onupdate=func.now()),
+)
+
+DEFAULT_SETTINGS = [
+    {
+        "key": "enable_groq_fallback",
+        "value": "true",
+        "description": "Enable automatic fallback to Groq when Gemini rate limits or credits are exhausted",
+    },
+    {
+        "key": "primary_llm_provider",
+        "value": "gemini",
+        "description": "Primary LLM provider to use for chat and advisories (gemini or groq)",
+    },
+    {
+        "key": "gemini_circuit_breaker_active",
+        "value": "false",
+        "description": "Flag indicating active failover status due to Gemini rate limits",
+    },
+]
+
+OBSOLETE_SETTING_KEYS = (
+    "enable_voice_messaging",
+    "config_enable_voice_messaging",
+    "enable_crop_image_diagnosis",
+    "config_enable_crop_image_diagnosis",
+)
+
+_SETTINGS_CACHE: dict[str, tuple[str, float]] = {}
+CACHE_TTL_SECONDS = 30.0
+
+
+def get_app_setting(key: str, default: str | None = None, eng=None) -> str | None:
+    """Retrieve setting value from app_settings with a 30s in-memory TTL cache."""
+    import time
+    now = time.time()
+    if key in _SETTINGS_CACHE:
+        val, expires_at = _SETTINGS_CACHE[key]
+        if now < expires_at:
+            return val
+
+    target_engine = eng or engine
+    try:
+        with target_engine.connect() as conn:
+            row = conn.execute(
+                select(app_settings_table.c.value).where(app_settings_table.c.key == key)
+            ).fetchone()
+            if row is not None:
+                val = str(row[0])
+                _SETTINGS_CACHE[key] = (val, now + CACHE_TTL_SECONDS)
+                return val
+    except Exception:
+        pass
+
+    return default
+
+
+def set_app_setting(key: str, value: str, description: str | None = None, eng=None) -> None:
+    """Set or update setting in app_settings table and invalidate/update cache."""
+    import time
+    target_engine = eng or engine
+    with target_engine.begin() as conn:
+        existing = conn.execute(
+            select(app_settings_table).where(app_settings_table.c.key == key)
+        ).fetchone()
+        if existing:
+            conn.execute(
+                app_settings_table.update()
+                .where(app_settings_table.c.key == key)
+                .values(value=value, updated_at=func.now())
+            )
+        else:
+            conn.execute(
+                app_settings_table.insert().values(
+                    key=key, value=value, description=description
+                )
+            )
+    _SETTINGS_CACHE[key] = (value, time.time() + CACHE_TTL_SECONDS)
+
 
 DEFAULT_TIERS = [
     {
@@ -97,21 +214,32 @@ DEFAULT_TIERS = [
 
 def init_db(target_engine=None):
     """Ensure tables exist and seed initial tier limits."""
-    from sqlalchemy import text
+    from sqlalchemy import inspect, text
     eng = target_engine or engine
     metadata.create_all(eng)
 
     # Ensure backwards compatibility for name_changes_count and phone_number on existing tables
-    with eng.begin() as conn:
-        try:
-            conn.execute(text("ALTER TABLE users ADD COLUMN name_changes_count INTEGER DEFAULT 0"))
-        except Exception:
-            pass  # Already exists or dialect handled by create_all
-
-        try:
-            conn.execute(text("ALTER TABLE users ADD COLUMN phone_number VARCHAR(32)"))
-        except Exception:
-            pass
+    try:
+        inspector = inspect(eng)
+        if inspector.has_table("users"):
+            existing_cols = {col["name"] for col in inspector.get_columns("users")}
+            if "name_changes_count" not in existing_cols:
+                with eng.begin() as conn:
+                    conn.execute(text("ALTER TABLE users ADD COLUMN name_changes_count INTEGER DEFAULT 0"))
+            if "phone_number" not in existing_cols:
+                with eng.begin() as conn:
+                    conn.execute(text("ALTER TABLE users ADD COLUMN phone_number VARCHAR(32)"))
+            if "pending_question" not in existing_cols:
+                with eng.begin() as conn:
+                    conn.execute(text("ALTER TABLE users ADD COLUMN pending_question TEXT"))
+            if "fpo_id" not in existing_cols:
+                with eng.begin() as conn:
+                    conn.execute(
+                        text("ALTER TABLE users ADD COLUMN fpo_id INTEGER REFERENCES fpos(fpo_id) ON DELETE SET NULL")
+                    )
+                    conn.execute(text("CREATE INDEX IF NOT EXISTS idx_users_fpo_id ON users(fpo_id)"))
+    except Exception as exc:
+        logger.warning("Could not verify/migrate users table columns: %s", exc)
 
     # Seed default tiers if not present
     with eng.begin() as conn:
@@ -121,3 +249,17 @@ def init_db(target_engine=None):
             ).fetchone()
             if not existing:
                 conn.execute(user_tiers_table.insert().values(**tier))
+
+    # Seed default settings if not present and remove retired multimodal flags
+    with eng.begin() as conn:
+        conn.execute(
+            app_settings_table.delete().where(app_settings_table.c.key.in_(OBSOLETE_SETTING_KEYS))
+        )
+        for obsolete_key in OBSOLETE_SETTING_KEYS:
+            _SETTINGS_CACHE.pop(obsolete_key, None)
+        for setting in DEFAULT_SETTINGS:
+            existing = conn.execute(
+                select(app_settings_table).where(app_settings_table.c.key == setting["key"])
+            ).fetchone()
+            if not existing:
+                conn.execute(app_settings_table.insert().values(**setting))
