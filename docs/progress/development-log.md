@@ -170,3 +170,19 @@ Ensure manually pre-registered `users.name` values (e.g., rows seeded with place
 ### Status
 
 Implemented and verified. 160 backend tests passing (`cd backend && venv/bin/python -m pytest tests/ -v`). Migration `013_fpos_and_user_fpo_id.sql` ready for Supabase SQL Editor execution.
+
+## 2026-12-17 — WhatsApp `ConnectTimeout` retry resilience
+
+### Objective
+
+Diagnose and mitigate `httpx.ConnectTimeout` failures in `_post_whatsapp_payload` (`backend/app/api/whatsapp.py`) when dispatching outbound WhatsApp messages to `graph.facebook.com`.
+
+### Changes Made
+
+- Updated `backend/app/api/whatsapp.py`: configured `httpx.Timeout(WHATSAPP_READ_TIMEOUT_SECONDS, connect=WHATSAPP_CONNECT_TIMEOUT_SECONDS)` (`15.0`s each) in `send_whatsapp_message` and added bounded retry with linear backoff (`WHATSAPP_CONNECT_MAX_ATTEMPTS = 3`, `WHATSAPP_RETRY_BACKOFF_SECONDS = 0.5`) specifically for `httpx.ConnectTimeout` in `_post_whatsapp_payload`.
+- Preserved single-attempt behavior for `httpx.ReadTimeout` (preventing duplicate WhatsApp message delivery) and non-timeout exceptions / 4xx responses (preserving interactive-to-text fallback).
+- Added unit tests in `backend/tests/test_whatsapp.py` covering `ConnectTimeout` retry recovery, bounded exhaustion returning `False`, and no-retry on `ReadTimeout`.
+
+### Status
+
+Implemented and verified. 163 backend tests passing (`cd backend && ./venv/bin/python -m pytest -q`).

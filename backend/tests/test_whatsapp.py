@@ -1450,3 +1450,104 @@ def test_whatsapp_webhook_temp_user_preserves_manual_name_and_fpo_id(monkeypatch
         assert row is not None
         assert row["name"] == "Mahesh Gowda"
         assert row["fpo_id"] == fpo_id
+
+
+@pytest.mark.anyio
+async def test_send_whatsapp_message_retries_on_connect_timeout(monkeypatch):
+    import httpx
+    from app.api import whatsapp
+
+    monkeypatch.setattr(whatsapp, "WHATSAPP_TOKEN", "mock_token")
+    monkeypatch.setattr(whatsapp, "WHATSAPP_PHONE_NUMBER_ID", "123456")
+    monkeypatch.setattr(whatsapp, "WHATSAPP_RETRY_BACKOFF_SECONDS", 0.0)
+
+    attempts = 0
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json=None, headers=None):
+            nonlocal attempts
+            attempts += 1
+            if attempts < 3:
+                raise httpx.ConnectTimeout("timed out", request=httpx.Request("POST", url))
+            return httpx.Response(200, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+
+    ok = await whatsapp.send_whatsapp_message("919876543210", "Water wheat at CRI stage.")
+    assert ok is True
+    assert attempts == 3
+
+
+@pytest.mark.anyio
+async def test_send_whatsapp_message_returns_false_after_exhausting_connect_timeouts(monkeypatch):
+    import httpx
+    from app.api import whatsapp
+
+    monkeypatch.setattr(whatsapp, "WHATSAPP_TOKEN", "mock_token")
+    monkeypatch.setattr(whatsapp, "WHATSAPP_PHONE_NUMBER_ID", "123456")
+    monkeypatch.setattr(whatsapp, "WHATSAPP_RETRY_BACKOFF_SECONDS", 0.0)
+
+    attempts = 0
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json=None, headers=None):
+            nonlocal attempts
+            attempts += 1
+            raise httpx.ConnectTimeout("timed out", request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+
+    ok = await whatsapp.send_whatsapp_message("919876543210", "Water wheat at CRI stage.")
+    assert ok is False
+    assert attempts == whatsapp.WHATSAPP_CONNECT_MAX_ATTEMPTS
+
+
+@pytest.mark.anyio
+async def test_send_whatsapp_message_does_not_retry_read_timeout(monkeypatch):
+    import httpx
+    from app.api import whatsapp
+
+    monkeypatch.setattr(whatsapp, "WHATSAPP_TOKEN", "mock_token")
+    monkeypatch.setattr(whatsapp, "WHATSAPP_PHONE_NUMBER_ID", "123456")
+    monkeypatch.setattr(whatsapp, "WHATSAPP_RETRY_BACKOFF_SECONDS", 0.0)
+
+    attempts = 0
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json=None, headers=None):
+            nonlocal attempts
+            attempts += 1
+            raise httpx.ReadTimeout("read timed out", request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+
+    ok = await whatsapp.send_whatsapp_message("919876543210", "Water wheat at CRI stage.")
+    assert ok is False
+    assert attempts == 1
