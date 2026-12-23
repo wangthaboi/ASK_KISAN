@@ -10,6 +10,16 @@ from app.main import app
 client = TestClient(app)
 
 
+@pytest.fixture(autouse=True)
+def _clear_settings_cache_per_test():
+    """Prevent module-level app_settings cache from leaking between tests in this module."""
+    from app.database import schema
+
+    schema._SETTINGS_CACHE.clear()
+    yield
+    schema._SETTINGS_CACHE.clear()
+
+
 def test_whatsapp_webhook_verification_success(monkeypatch):
     monkeypatch.setattr("app.api.whatsapp.WHATSAPP_VERIFY_TOKEN", "test_secret_token_123")
 
@@ -173,7 +183,10 @@ def test_whatsapp_webhook_bsuid_only_user_receives_reply(monkeypatch):
 
 
 def test_whatsapp_voice_message_blocked_for_free_tier(monkeypatch):
-    _setup_isolated_sqlite(monkeypatch)
+    test_engine = _setup_isolated_sqlite(monkeypatch)
+    from app.database import schema
+
+    schema.set_app_setting("enable_new_user_ultra_trial", "false", eng=test_engine)
     mock_send = AsyncMock()
     monkeypatch.setattr("app.api.whatsapp.send_whatsapp_message", mock_send)
     mock_download = AsyncMock()
@@ -222,6 +235,8 @@ def test_whatsapp_image_message_blocked_for_free_and_pro_tiers(monkeypatch):
     from sqlalchemy import update
     from app.database import schema
     from app.services import user_service
+
+    schema.set_app_setting("enable_new_user_ultra_trial", "false", eng=test_engine)
 
     mock_send = AsyncMock()
     monkeypatch.setattr("app.api.whatsapp.send_whatsapp_message", mock_send)
@@ -294,6 +309,7 @@ def _setup_isolated_sqlite(monkeypatch):
     monkeypatch.setattr(user_service, "engine", test_engine)
     monkeypatch.setattr(token_service, "engine", test_engine)
     monkeypatch.setattr(history_service, "engine", test_engine)
+    schema._SETTINGS_CACHE.clear()
     schema.init_db(test_engine)
     return test_engine
 
@@ -1335,7 +1351,8 @@ def test_whatsapp_interactive_button_tap_resolves_followup_end_to_end(monkeypatc
     )
     assert res2.status_code == 200
     assert "Which fertilizer dose is best for wheat?" in seen_prompts[1]
-    assert "120 kg N per hectare" in sent[1]
+    assert "15-day free Ultra Plan trial" in sent[1]
+    assert "120 kg N per hectare" in sent[2]
 
 
 

@@ -31,6 +31,15 @@ from app.services.multimodal_service import (
     diagnose_crop_image_with_gemini,
 )
 from app.services.user_service import get_or_create_user, get_tier_multimodal_access
+from app.services.trial_service import (
+    activate_new_user_ultra_trial,
+    build_trial_active_message,
+    claim_trial_notice,
+    has_pending_trial_notice,
+    pop_activated_in_context,
+    preview_effective_user_type,
+    release_trial_notice,
+)
 from app.services.token_service import (
     check_daily_quota,
     record_token_usage,
@@ -362,6 +371,25 @@ async def sync_whatsapp_user_profile(
         logger.warning("Failed to sync WhatsApp user profile for %s: %s", user_id, exc)
 
 
+async def _maybe_send_trial_active_notice(
+    reply_target: str,
+    user_id: str,
+    user: dict | None = None,
+) -> None:
+    """Send the one-time 15-day Ultra free trial notice when a trial just activated on this turn."""
+    try:
+        resolved_user = user or pop_activated_in_context(user_id)
+        if not resolved_user or not has_pending_trial_notice(resolved_user):
+            return
+        if not claim_trial_notice(resolved_user["user_id"]):
+            return
+        sent = await send_whatsapp_message(reply_target, build_trial_active_message(resolved_user))
+        if not sent:
+            release_trial_notice(resolved_user["user_id"])
+    except Exception as exc:
+        logger.warning("Failed sending trial active notice to %s: %s", reply_target, exc)
+
+
 async def process_inbound_message(
     reply_target: str,
     user_text: str,
@@ -381,7 +409,9 @@ async def process_inbound_message(
             phone_number=phone_number,
             **extra_kwargs,
         )
-        await send_whatsapp_message(reply_target, answer)
+        sent = await send_whatsapp_message(reply_target, answer)
+        if sent:
+            await _maybe_send_trial_active_notice(reply_target, effective_user_id)
     except Exception as exc:
         logger.exception("Error generating RAG answer for WhatsApp user %s: %s", reply_target, exc)
         fallback = (
@@ -434,7 +464,8 @@ async def _ensure_multimodal_access(
         await send_whatsapp_message(reply_target, get_quota_unavailable_message(user.get("name")))
         return None
 
-    user_type = user.get("user_type") or "Free"
+    # Preview effective tier read-only so failed downloads/STT/Vision never burn trial days
+    user_type = preview_effective_user_type(user)
     allow_voice, allow_image = get_tier_multimodal_access(user_type)
     is_allowed = allow_voice if feature == "voice" else allow_image
     if not is_allowed:
@@ -493,11 +524,7 @@ async def process_inbound_voice_message(
             await send_whatsapp_message(reply_target, clarify_msg)
             return
 
-        # Record transcription token cost (request_count is incremented by answer_question below)
-        if transcription_tokens > 0:
-            record_token_usage(effective_user_id, transcription_tokens, increment_request=False)
-
-        # 3. Process transcribed query through RAG engine (records quotas and chat memory)
+        # 3. Process transcribed query through RAG engine first so trial activates only on valid answer
         answer, _ = answer_question(
             transcript,
             language="auto",
@@ -506,11 +533,17 @@ async def process_inbound_voice_message(
             **extra_kwargs,
         )
 
+        # Record transcription token cost after answer_question so pre-answer eligibility checks stay accurate
+        if transcription_tokens > 0:
+            record_token_usage(effective_user_id, transcription_tokens, increment_request=False)
+
         formatted_reply = (
             f"🎙️ *Voice Question Heard:*\n\"{transcript}\"\n\n"
             f"🌾 *ASK KISAN Advisory:*\n{answer}"
         )
-        await send_whatsapp_message(reply_target, formatted_reply)
+        sent = await send_whatsapp_message(reply_target, formatted_reply)
+        if sent:
+            await _maybe_send_trial_active_notice(reply_target, effective_user_id)
     except Exception as exc:
         logger.exception("Error processing voice message for WhatsApp user %s: %s", reply_target, exc)
         fallback = (
@@ -554,13 +587,16 @@ async def process_inbound_image_message(
             image_bytes, mime_type, caption=caption, **profile_kwargs
         )
 
-        # 3. Record tokens and history
+        # 3. Activate trial only after diagnosis succeeded, then record tokens and history
+        user = activate_new_user_ultra_trial(user)
         record_token_usage(effective_user_id, tokens_used)
         chat_prompt = f"[Crop Photo Uploaded] {caption or ''}".strip()
         save_chat_turn(effective_user_id, "user", chat_prompt, tokens=0)
         save_chat_turn(effective_user_id, "assistant", advisory, tokens=tokens_used)
 
-        await send_whatsapp_message(reply_target, advisory)
+        sent = await send_whatsapp_message(reply_target, advisory)
+        if sent:
+            await _maybe_send_trial_active_notice(reply_target, effective_user_id, user=user)
     except Exception as exc:
         logger.exception("Error processing crop image for WhatsApp user %s: %s", reply_target, exc)
         fallback = (

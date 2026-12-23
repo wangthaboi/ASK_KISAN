@@ -8,6 +8,7 @@ logger = logging.getLogger(__name__)
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
@@ -18,6 +19,7 @@ from app.config import ADMIN_API_KEY, CORS_ORIGINS
 from app.database.test_db import get_tables
 from app.services.embedding_service import auto_sync_embeddings_worker, run_sync_pipeline
 from app.services.crypto_service import ensure_encryption_ready
+from app.services.fpo_service import import_fpo_members, set_fpo_plan
 from app.services.history_service import get_web_session_history, save_web_session_turn
 from app.services.query import (
     answer_question,
@@ -130,6 +132,41 @@ async def sync_embeddings(request: Request):
             status_code=500,
             detail="Embedding synchronization failed.",
         ) from error
+
+
+class FpoPlanUpdateRequest(BaseModel):
+    plan_type: str = Field(..., min_length=1, max_length=50)
+
+
+class FpoMemberInput(BaseModel):
+    phone_number: str = Field(..., min_length=1, max_length=32)
+    name: str | None = Field(default=None, max_length=255)
+    location: str | None = Field(default=None, max_length=255)
+    user_type: str | None = Field(default=None, max_length=50)
+
+
+class FpoMemberImportRequest(BaseModel):
+    members: list[FpoMemberInput] = Field(..., min_length=1, max_length=5000)
+
+
+@app.patch("/admin/fpos/{fpo_id}/plan", dependencies=[Depends(require_admin_key)])
+def update_fpo_plan(fpo_id: int, payload: FpoPlanUpdateRequest):
+    """Set an FPO's subscription tier ('Free', 'Pro', 'Ultra') without altering personal paid tiers."""
+    try:
+        return set_fpo_plan(fpo_id, payload.plan_type)
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
+    except LookupError as err:
+        raise HTTPException(status_code=404, detail=str(err)) from err
+
+
+@app.post("/admin/fpos/{fpo_id}/members", dependencies=[Depends(require_admin_key)])
+def add_fpo_members(fpo_id: int, payload: FpoMemberImportRequest):
+    """Bulk-link or pre-register FPO farmers by phone number without creating duplicates."""
+    try:
+        return import_fpo_members(fpo_id, [m.model_dump() for m in payload.members])
+    except LookupError as err:
+        raise HTTPException(status_code=404, detail=str(err)) from err
 
 
 @app.post("/query", response_model=QueryResponse)

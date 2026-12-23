@@ -7,6 +7,8 @@
 - Environment loading at `backend/app/config.py`.
 - OpenAI terminal chat and embedding scripts in `backend/app/scripts/`.
 - Query orchestration at `backend/app/services/query.py`, which uses existing retrieval, limits answer generation to supplied context, and returns table/record source references.
+- Effective user tier and trial lifecycle resolution at `backend/app/services/trial_service.py` (computing `max(users.user_type, fpos.plan_type)` and granting a 15-day Ultra free trial on first real chat for eligible `Free` users, toggleable via `app_settings.enable_new_user_ultra_trial`).
+- FPO plan management and duplicate-safe member import at `backend/app/services/fpo_service.py` (linking existing WhatsApp users by phone, updating official FPO names, and leaving `users.user_type` untouched).
 - SlowAPI rate limiting at 10 requests/minute per client IP for the public query endpoint.
 
 ## Current limitations
