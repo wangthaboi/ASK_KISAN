@@ -42,6 +42,10 @@ from app.services.history_service import (
     parse_option_selection,
     save_chat_turn,
 )
+from app.services.trial_service import (
+    activate_new_user_ultra_trial,
+    preview_effective_user_type,
+)
 
 
 SYSTEM_PROMPT = """
@@ -469,8 +473,8 @@ def answer_question(
             save_chat_turn(effective_user_id, "assistant", loc_update_msg, tokens=0)
             return loc_update_msg, ["location-update"]
 
-        # Check daily token quota
-        user_type = user.get("user_type", "Free")
+        # Check daily token quota using read-only effective tier preview (no trial burned before valid answer)
+        user_type = preview_effective_user_type(user)
         has_quota, tokens_used_today, daily_limit = check_daily_quota(effective_user_id, user_type)
         if not has_quota:
             if tokens_used_today < 0:
@@ -596,6 +600,10 @@ def answer_question(
     answer = normalize_whatsapp_formatting(answer)
     if location_declined_turn:
         answer = f"{LOCATION_DECLINE_NOTE}{answer}"
+
+    # Activate 15-day Ultra trial only after a real agricultural answer succeeded
+    if effective_user_id and user is not None:
+        user = activate_new_user_ultra_trial(user)
 
     # Record tokens and conversation history
     if effective_user_id:

@@ -6,8 +6,15 @@ import logging
 import re
 from sqlalchemy import delete, select
 from app.database.db import engine
-from app.database.schema import chat_history_table, user_tiers_table, users_table, web_chat_history_table
+from app.database.schema import (
+    chat_history_table,
+    fpos_table,
+    user_tiers_table,
+    users_table,
+    web_chat_history_table,
+)
 from app.services.crypto_service import decrypt_text, encrypt_text
+from app.services.trial_service import get_effective_user_type
 
 logger = logging.getLogger(__name__)
 
@@ -111,17 +118,40 @@ def save_chat_turn(user_id: str, role: str, content: str, tokens: int = 0) -> No
             if role != "assistant":
                 return
 
-            # Keep (max_history_messages + 5) * 2 rows (e.g. 22 rows = 11 Q&A pairs for Free)
-            tier_limit = conn.execute(
-                select(user_tiers_table.c.max_history_messages)
+            # Keep (max_history_messages + 5) * 2 rows based on effective tier (single query when base tier matches)
+            user_row = conn.execute(
+                select(
+                    users_table.c.user_type,
+                    users_table.c.trial_started_at,
+                    users_table.c.trial_ends_at,
+                    fpos_table.c.plan_type.label("fpo_plan_type"),
+                    user_tiers_table.c.max_history_messages.label("own_tier_limit"),
+                )
                 .select_from(
                     users_table.outerjoin(
+                        fpos_table,
+                        (users_table.c.fpo_id == fpos_table.c.fpo_id) & (fpos_table.c.is_active.is_(True)),
+                    ).outerjoin(
                         user_tiers_table,
                         users_table.c.user_type == user_tiers_table.c.user_type,
                     )
                 )
                 .where(users_table.c.user_id == user_id)
-            ).scalar()
+            ).mappings().fetchone()
+
+            if user_row:
+                own_tier = user_row["user_type"] or "Free"
+                effective_tier = get_effective_user_type(dict(user_row))
+                if effective_tier == own_tier:
+                    tier_limit = user_row["own_tier_limit"]
+                else:
+                    tier_limit = conn.execute(
+                        select(user_tiers_table.c.max_history_messages).where(
+                            user_tiers_table.c.user_type == effective_tier
+                        )
+                    ).scalar()
+            else:
+                tier_limit = None
             keep_limit = ((tier_limit or DEFAULT_HISTORY_LIMIT) + HISTORY_PRUNE_BUFFER) * 2
 
             keep_ids = [

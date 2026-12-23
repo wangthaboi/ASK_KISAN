@@ -35,6 +35,7 @@ fpos_table = Table(
     Column("district", String(100), nullable=True),
     Column("state", String(100), nullable=True),
     Column("contact_phone", String(32), nullable=True),
+    Column("plan_type", String(50), nullable=False, server_default="Free"),
     Column("is_active", Boolean, nullable=False, server_default=text("true")),
     Column("created_at", DateTime, server_default=func.now()),
     Column("updated_at", DateTime, server_default=func.now(), onupdate=func.now()),
@@ -52,6 +53,9 @@ users_table = Table(
     Column("onboarding_step", String(50), nullable=False, server_default="ask_name"),
     Column("name_changes_count", Integer, nullable=False, server_default="0"),
     Column("pending_question", Text, nullable=True),
+    Column("trial_started_at", DateTime(timezone=True), nullable=True),
+    Column("trial_ends_at", DateTime(timezone=True), nullable=True),
+    Column("trial_notice_sent_at", DateTime(timezone=True), nullable=True),
     Column("created_at", DateTime, server_default=func.now()),
     Column("updated_at", DateTime, server_default=func.now(), onupdate=func.now()),
 )
@@ -122,6 +126,11 @@ DEFAULT_SETTINGS = [
         "key": "gemini_circuit_breaker_active",
         "value": "false",
         "description": "Flag indicating active failover status due to Gemini rate limits",
+    },
+    {
+        "key": "enable_new_user_ultra_trial",
+        "value": "true",
+        "description": "Grant new Free users a 15-day Ultra plan trial on their first chat message",
     },
 ]
 
@@ -218,9 +227,15 @@ def init_db(target_engine=None):
     eng = target_engine or engine
     metadata.create_all(eng)
 
-    # Ensure backwards compatibility for name_changes_count and phone_number on existing tables
+    # Ensure backwards compatibility for columns added after initial deployment
     try:
         inspector = inspect(eng)
+        ts_type = "TIMESTAMPTZ" if eng.dialect.name == "postgresql" else "DATETIME"
+        if inspector.has_table("fpos"):
+            fpo_cols = {col["name"] for col in inspector.get_columns("fpos")}
+            if "plan_type" not in fpo_cols:
+                with eng.begin() as conn:
+                    conn.execute(text("ALTER TABLE fpos ADD COLUMN plan_type VARCHAR(50) NOT NULL DEFAULT 'Free'"))
         if inspector.has_table("users"):
             existing_cols = {col["name"] for col in inspector.get_columns("users")}
             if "name_changes_count" not in existing_cols:
@@ -238,6 +253,10 @@ def init_db(target_engine=None):
                         text("ALTER TABLE users ADD COLUMN fpo_id INTEGER REFERENCES fpos(fpo_id) ON DELETE SET NULL")
                     )
                     conn.execute(text("CREATE INDEX IF NOT EXISTS idx_users_fpo_id ON users(fpo_id)"))
+            for trial_col in ("trial_started_at", "trial_ends_at", "trial_notice_sent_at"):
+                if trial_col not in existing_cols:
+                    with eng.begin() as conn:
+                        conn.execute(text(f"ALTER TABLE users ADD COLUMN {trial_col} {ts_type}"))
     except Exception as exc:
         logger.warning("Could not verify/migrate users table columns: %s", exc)
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import logging
@@ -30,6 +31,15 @@ from app.services.multimodal_service import (
     diagnose_crop_image_with_gemini,
 )
 from app.services.user_service import get_or_create_user, get_tier_multimodal_access
+from app.services.trial_service import (
+    activate_new_user_ultra_trial,
+    build_trial_active_message,
+    claim_trial_notice,
+    has_pending_trial_notice,
+    pop_activated_in_context,
+    preview_effective_user_type,
+    release_trial_notice,
+)
 from app.services.token_service import (
     check_daily_quota,
     record_token_usage,
@@ -75,6 +85,10 @@ def verify_meta_signature(payload_bytes: bytes, signature_header: str | None) ->
 WHATSAPP_INTERACTIVE_BODY_LIMIT = 1024
 WHATSAPP_BUTTON_TITLE_LIMIT = 20
 WHATSAPP_MAX_REPLY_BUTTONS = 3
+WHATSAPP_CONNECT_TIMEOUT_SECONDS = 15.0
+WHATSAPP_READ_TIMEOUT_SECONDS = 15.0
+WHATSAPP_CONNECT_MAX_ATTEMPTS = 3
+WHATSAPP_RETRY_BACKOFF_SECONDS = 0.5
 _FOLLOWUP_HEADING_PATTERN = re.compile(r"(?im)^\s*\*?\s*💡\s*\*?You can also ask\s*:?\*?\s*(?:\n|$)")
 
 
@@ -201,21 +215,50 @@ async def _post_whatsapp_payload(
     payload: dict[str, Any],
     to_phone: str,
 ) -> bool:
-    """Send a single WhatsApp Graph API payload and report success."""
-    try:
-        response = await client.post(url, json=payload, headers=headers)
-        if response.status_code >= 400:
-            logger.error(
-                "Meta Graph API error (%s): %d - %s",
+    """Send a single WhatsApp Graph API payload, retrying transient connect timeouts."""
+    max_attempts = max(1, WHATSAPP_CONNECT_MAX_ATTEMPTS)
+    for attempt in range(1, max_attempts + 1):
+        try:
+            response = await client.post(url, json=payload, headers=headers)
+            if response.status_code >= 400:
+                logger.error(
+                    "Meta Graph API error (%s): %d - %s",
+                    payload.get("type"),
+                    response.status_code,
+                    response.text,
+                )
+                return False
+            return True
+        except httpx.ConnectTimeout as exc:
+            if attempt < max_attempts:
+                logger.warning(
+                    "WhatsApp %s message to %s hit %s (attempt %d/%d); retrying...",
+                    payload.get("type"),
+                    to_phone,
+                    type(exc).__name__,
+                    attempt,
+                    max_attempts,
+                )
+                if WHATSAPP_RETRY_BACKOFF_SECONDS > 0:
+                    await asyncio.sleep(WHATSAPP_RETRY_BACKOFF_SECONDS * attempt)
+                continue
+            logger.exception(
+                "Failed to dispatch WhatsApp %s message to %s after %d attempts: %s",
                 payload.get("type"),
-                response.status_code,
-                response.text,
+                to_phone,
+                max_attempts,
+                exc,
             )
             return False
-        return True
-    except Exception as exc:
-        logger.exception("Failed to dispatch WhatsApp %s message to %s: %s", payload.get("type"), to_phone, exc)
-        return False
+        except Exception as exc:
+            logger.exception(
+                "Failed to dispatch WhatsApp %s message to %s: %s",
+                payload.get("type"),
+                to_phone,
+                exc,
+            )
+            return False
+    return False
 
 
 async def send_whatsapp_message(to_phone: str, message_text: str) -> bool:
@@ -233,7 +276,8 @@ async def send_whatsapp_message(to_phone: str, message_text: str) -> bool:
 
     main_body, followup_section, questions = split_followup_section(message_text)
 
-    async with httpx.AsyncClient(timeout=10.0) as client:
+    timeout = httpx.Timeout(WHATSAPP_READ_TIMEOUT_SECONDS, connect=WHATSAPP_CONNECT_TIMEOUT_SECONDS)
+    async with httpx.AsyncClient(timeout=timeout) as client:
         if not questions:
             return await _post_whatsapp_payload(
                 client, url, headers, build_text_payload(to_phone, message_text), to_phone
@@ -327,6 +371,25 @@ async def sync_whatsapp_user_profile(
         logger.warning("Failed to sync WhatsApp user profile for %s: %s", user_id, exc)
 
 
+async def _maybe_send_trial_active_notice(
+    reply_target: str,
+    user_id: str,
+    user: dict | None = None,
+) -> None:
+    """Send the one-time 15-day Ultra free trial notice when a trial just activated on this turn."""
+    try:
+        resolved_user = user or pop_activated_in_context(user_id)
+        if not resolved_user or not has_pending_trial_notice(resolved_user):
+            return
+        if not claim_trial_notice(resolved_user["user_id"]):
+            return
+        sent = await send_whatsapp_message(reply_target, build_trial_active_message(resolved_user))
+        if not sent:
+            release_trial_notice(resolved_user["user_id"])
+    except Exception as exc:
+        logger.warning("Failed sending trial active notice to %s: %s", reply_target, exc)
+
+
 async def process_inbound_message(
     reply_target: str,
     user_text: str,
@@ -346,7 +409,9 @@ async def process_inbound_message(
             phone_number=phone_number,
             **extra_kwargs,
         )
-        await send_whatsapp_message(reply_target, answer)
+        sent = await send_whatsapp_message(reply_target, answer)
+        if sent:
+            await _maybe_send_trial_active_notice(reply_target, effective_user_id)
     except Exception as exc:
         logger.exception("Error generating RAG answer for WhatsApp user %s: %s", reply_target, exc)
         fallback = (
@@ -399,7 +464,8 @@ async def _ensure_multimodal_access(
         await send_whatsapp_message(reply_target, get_quota_unavailable_message(user.get("name")))
         return None
 
-    user_type = user.get("user_type") or "Free"
+    # Preview effective tier read-only so failed downloads/STT/Vision never burn trial days
+    user_type = preview_effective_user_type(user)
     allow_voice, allow_image = get_tier_multimodal_access(user_type)
     is_allowed = allow_voice if feature == "voice" else allow_image
     if not is_allowed:
@@ -458,11 +524,7 @@ async def process_inbound_voice_message(
             await send_whatsapp_message(reply_target, clarify_msg)
             return
 
-        # Record transcription token cost (request_count is incremented by answer_question below)
-        if transcription_tokens > 0:
-            record_token_usage(effective_user_id, transcription_tokens, increment_request=False)
-
-        # 3. Process transcribed query through RAG engine (records quotas and chat memory)
+        # 3. Process transcribed query through RAG engine first so trial activates only on valid answer
         answer, _ = answer_question(
             transcript,
             language="auto",
@@ -471,11 +533,17 @@ async def process_inbound_voice_message(
             **extra_kwargs,
         )
 
+        # Record transcription token cost after answer_question so pre-answer eligibility checks stay accurate
+        if transcription_tokens > 0:
+            record_token_usage(effective_user_id, transcription_tokens, increment_request=False)
+
         formatted_reply = (
             f"🎙️ *Voice Question Heard:*\n\"{transcript}\"\n\n"
             f"🌾 *ASK KISAN Advisory:*\n{answer}"
         )
-        await send_whatsapp_message(reply_target, formatted_reply)
+        sent = await send_whatsapp_message(reply_target, formatted_reply)
+        if sent:
+            await _maybe_send_trial_active_notice(reply_target, effective_user_id)
     except Exception as exc:
         logger.exception("Error processing voice message for WhatsApp user %s: %s", reply_target, exc)
         fallback = (
@@ -519,13 +587,16 @@ async def process_inbound_image_message(
             image_bytes, mime_type, caption=caption, **profile_kwargs
         )
 
-        # 3. Record tokens and history
+        # 3. Activate trial only after diagnosis succeeded, then record tokens and history
+        user = activate_new_user_ultra_trial(user)
         record_token_usage(effective_user_id, tokens_used)
         chat_prompt = f"[Crop Photo Uploaded] {caption or ''}".strip()
         save_chat_turn(effective_user_id, "user", chat_prompt, tokens=0)
         save_chat_turn(effective_user_id, "assistant", advisory, tokens=tokens_used)
 
-        await send_whatsapp_message(reply_target, advisory)
+        sent = await send_whatsapp_message(reply_target, advisory)
+        if sent:
+            await _maybe_send_trial_active_notice(reply_target, effective_user_id, user=user)
     except Exception as exc:
         logger.exception("Error processing crop image for WhatsApp user %s: %s", reply_target, exc)
         fallback = (

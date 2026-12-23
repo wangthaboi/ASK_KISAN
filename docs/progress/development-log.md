@@ -170,3 +170,38 @@ Ensure manually pre-registered `users.name` values (e.g., rows seeded with place
 ### Status
 
 Implemented and verified. 160 backend tests passing (`cd backend && venv/bin/python -m pytest tests/ -v`). Migration `013_fpos_and_user_fpo_id.sql` ready for Supabase SQL Editor execution.
+
+## 2026-12-21 — 15-day new-user Ultra trial, FPO plans, and duplicate-safe member import
+
+### Objective
+
+Implement the 15-day new-user Ultra free trial (starting only on a user's first real chat, including manually pre-added `Free` users), support single-row FPO-level `Pro`/`Ultra` plans that preserve individual paid tiers (`Pro` → FPO `Ultra` → FPO `Free`), and prevent duplicate rows while updating WhatsApp aliases (`XYZ`) to official FPO names (`BCD`) during partner FPO list imports.
+
+### Changes Made
+
+- Updated `backend/app/database/schema.py` and created `database/migrations/014_new_user_ultra_trial_and_fpo_plans.sql`: added `fpos.plan_type`, `users.trial_started_at`, `users.trial_ends_at`, `users.trial_notice_sent_at`, and `app_settings.enable_new_user_ultra_trial`.
+- Updated `backend/app/services/user_service.py`: joined `fpos.plan_type` in `get_or_create_user` (`_select_user_with_fpo`, zero extra round-trips) and propagated `trial_*` columns during BSUID migration.
+- Created `backend/app/services/trial_service.py`: effective tier resolution `max(users.user_type, fpos.plan_type)` vs. 15-day Ultra trial, single combined `EXISTS` eligibility check, atomic conditional trial activation & notice claim/release, and `build_trial_active_message`.
+- Created `backend/app/services/fpo_service.py` and added `X-Admin-Key` endpoints `PATCH /admin/fpos/{fpo_id}/plan` and `POST /admin/fpos/{fpo_id}/members` in `backend/app/main.py`.
+- Wired `trial_service` into `backend/app/services/query.py`, `backend/app/services/history_service.py`, and `backend/app/api/whatsapp.py` (guarding against burning trial days when Gemini is unavailable on multimodal first messages).
+- Added comprehensive unit/integration tests in `backend/tests/test_trial_service.py`, updated `backend/tests/test_whatsapp.py`, and documented ADR `004` + living docs.
+
+### Status
+
+Implemented and verified. 176 backend tests passing (`cd backend && venv/bin/python -m pytest tests/ -v`). Migration `014_new_user_ultra_trial_and_fpo_plans.sql` ready for Supabase SQL Editor execution.
+
+## 2026-12-17 — WhatsApp `ConnectTimeout` retry resilience
+
+### Objective
+
+Diagnose and mitigate `httpx.ConnectTimeout` failures in `_post_whatsapp_payload` (`backend/app/api/whatsapp.py`) when dispatching outbound WhatsApp messages to `graph.facebook.com`.
+
+### Changes Made
+
+- Updated `backend/app/api/whatsapp.py`: configured `httpx.Timeout(WHATSAPP_READ_TIMEOUT_SECONDS, connect=WHATSAPP_CONNECT_TIMEOUT_SECONDS)` (`15.0`s each) in `send_whatsapp_message` and added bounded retry with linear backoff (`WHATSAPP_CONNECT_MAX_ATTEMPTS = 3`, `WHATSAPP_RETRY_BACKOFF_SECONDS = 0.5`) specifically for `httpx.ConnectTimeout` in `_post_whatsapp_payload`.
+- Preserved single-attempt behavior for `httpx.ReadTimeout` (preventing duplicate WhatsApp message delivery) and non-timeout exceptions / 4xx responses (preserving interactive-to-text fallback).
+- Added unit tests in `backend/tests/test_whatsapp.py` covering `ConnectTimeout` retry recovery, bounded exhaustion returning `False`, and no-retry on `ReadTimeout`.
+
+### Status
+
+Implemented and verified. 163 backend tests passing (`cd backend && ./venv/bin/python -m pytest -q`).

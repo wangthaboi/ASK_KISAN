@@ -7,6 +7,7 @@ import re
 from sqlalchemy import select, update, delete, or_
 from app.database.db import engine
 from app.database.schema import (
+    fpos_table,
     users_table,
     daily_token_usage_table,
     chat_history_table,
@@ -262,6 +263,20 @@ def _phone_lookup_candidates(phone_number: str | None) -> list[str]:
     return candidates
 
 
+def _select_user_with_fpo(conn, where_clause):
+    """Fetch user row joined with its optional active FPO plan_type in a single query."""
+    return conn.execute(
+        select(users_table, fpos_table.c.plan_type.label("fpo_plan_type"))
+        .select_from(
+            users_table.outerjoin(
+                fpos_table,
+                (users_table.c.fpo_id == fpos_table.c.fpo_id) & (fpos_table.c.is_active.is_(True)),
+            )
+        )
+        .where(where_clause)
+    ).mappings().fetchone()
+
+
 def get_or_create_user(
     user_id: str,
     phone_number: str | None = None,
@@ -281,9 +296,7 @@ def get_or_create_user(
 
     try:
         with engine.begin() as conn:
-            row = conn.execute(
-                select(users_table).where(users_table.c.user_id == user_id)
-            ).mappings().fetchone()
+            row = _select_user_with_fpo(conn, users_table.c.user_id == user_id)
 
             if row:
                 updates: dict[str, str] = {}
@@ -304,12 +317,14 @@ def get_or_create_user(
             phone_candidates = _phone_lookup_candidates(phone)
             if phone_candidates:
                 existing_phone_user = conn.execute(
-                    select(users_table).where(
+                    select(users_table)
+                    .where(
                         or_(
                             users_table.c.user_id.in_(phone_candidates),
                             users_table.c.phone_number.in_(phone_candidates),
                         )
                     )
+                    .order_by(users_table.c.created_at.asc(), users_table.c.user_id.asc())
                 ).mappings().fetchone()
 
                 if existing_phone_user:
@@ -329,6 +344,9 @@ def get_or_create_user(
                                 onboarding_step=existing_phone_user.get("onboarding_step", "ask_name"),
                                 name_changes_count=existing_phone_user.get("name_changes_count", 0),
                                 pending_question=existing_phone_user.get("pending_question"),
+                                trial_started_at=existing_phone_user.get("trial_started_at"),
+                                trial_ends_at=existing_phone_user.get("trial_ends_at"),
+                                trial_notice_sent_at=existing_phone_user.get("trial_notice_sent_at"),
                             )
                         )
                         # 2. Update child table records to reference new BSUID
@@ -347,9 +365,7 @@ def get_or_create_user(
                             delete(users_table).where(users_table.c.user_id == old_id)
                         )
 
-                        migrated_row = conn.execute(
-                            select(users_table).where(users_table.c.user_id == user_id)
-                        ).mappings().fetchone()
+                        migrated_row = _select_user_with_fpo(conn, users_table.c.user_id == user_id)
                         if migrated_row:
                             return _decrypt_user_dict(dict(migrated_row))
 
@@ -370,10 +386,14 @@ def get_or_create_user(
                 "name": clean_name,
                 "location": None,
                 "fpo_id": None,
+                "fpo_plan_type": None,
                 "user_type": "Free",
                 "onboarding_step": "ask_name",
                 "name_changes_count": 0,
                 "pending_question": None,
+                "trial_started_at": None,
+                "trial_ends_at": None,
+                "trial_notice_sent_at": None,
                 "is_new": True,
             }
     except Exception as exc:
@@ -391,10 +411,14 @@ def get_or_create_user(
             "name": resolved_fallback_name,
             "location": cached.get("location"),
             "fpo_id": cached.get("fpo_id"),
+            "fpo_plan_type": cached.get("fpo_plan_type"),
             "user_type": "Free",
             "onboarding_step": cached.get("onboarding_step", "completed"),
             "name_changes_count": 0,
             "pending_question": cached.get("pending_question"),
+            "trial_started_at": None,
+            "trial_ends_at": None,
+            "trial_notice_sent_at": None,
             "_db_fallback": True,
         })
 
