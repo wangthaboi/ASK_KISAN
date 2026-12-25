@@ -51,8 +51,7 @@ users_table = Table(
     Column("location", String(255), nullable=True),
     Column("fpo_id", Integer, ForeignKey("fpos.fpo_id", ondelete="SET NULL"), nullable=True, index=True),
     Column("user_type", String(50), nullable=False, server_default="Free"),
-    Column("onboarding_step", String(50), nullable=False, server_default="ask_name"),
-    Column("name_changes_count", Integer, nullable=False, server_default="0"),
+    Column("onboarding_step", String(50), nullable=True),
     Column("pending_question", Text, nullable=True),
     Column("trial_started_at", DateTime(timezone=True), nullable=True),
     Column("trial_ends_at", DateTime(timezone=True), nullable=True),
@@ -263,9 +262,6 @@ def init_db(target_engine=None):
                     conn.execute(text("ALTER TABLE fpos ADD COLUMN plan_type VARCHAR(50) NOT NULL DEFAULT 'Free'"))
         if inspector.has_table("users"):
             existing_cols = {col["name"] for col in inspector.get_columns("users")}
-            if "name_changes_count" not in existing_cols:
-                with eng.begin() as conn:
-                    conn.execute(text("ALTER TABLE users ADD COLUMN name_changes_count INTEGER DEFAULT 0"))
             if "phone_number" not in existing_cols:
                 with eng.begin() as conn:
                     conn.execute(text("ALTER TABLE users ADD COLUMN phone_number VARCHAR(32)"))

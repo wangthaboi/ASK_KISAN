@@ -74,8 +74,7 @@ def test_schema_adds_trial_and_fpo_plan_columns_and_default_setting(setup_test_d
                 "location VARCHAR(255), "
                 "fpo_id INTEGER REFERENCES fpos(fpo_id) ON DELETE SET NULL, "
                 "user_type VARCHAR(50) NOT NULL DEFAULT 'Free', "
-                "onboarding_step VARCHAR(50) NOT NULL DEFAULT 'ask_name', "
-                "name_changes_count INTEGER NOT NULL DEFAULT 0, "
+                "onboarding_step VARCHAR(50) NULL DEFAULT NULL, "
                 "pending_question TEXT)"
             )
         )

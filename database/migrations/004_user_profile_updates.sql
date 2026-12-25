@@ -1,5 +1,4 @@
 -- ========================================================================
--- 004: User Profile Updates (One-Time Name Change & Flexible Location)
+-- 004: User Profile Updates (Superseded by 015)
 -- ========================================================================
-
-ALTER TABLE users ADD COLUMN IF NOT EXISTS name_changes_count INT NOT NULL DEFAULT 0;
+-- name_changes_count was removed in migration 015_drop_name_changes_count_and_nullable_onboarding_step.sql.

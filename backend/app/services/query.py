@@ -519,8 +519,7 @@ def answer_question(
         if user.get("onboarding_step") == "awaiting_location_for_query":
             saved_pending = (user.get("pending_question") or "").strip()
             if is_location_declined(question):
-                clear_pending_location_question(effective_user_id)
-                user["onboarding_step"] = "completed"
+                user["onboarding_step"] = clear_pending_location_question(effective_user_id)
                 user["pending_question"] = None
                 if not saved_pending:
                     declined_msg = (
@@ -543,8 +542,7 @@ def answer_question(
                 is_resolving_pending_location = True
                 skip_location_prompt = True
             else:
-                clear_pending_location_question(effective_user_id)
-                user["onboarding_step"] = "completed"
+                user["onboarding_step"] = clear_pending_location_question(effective_user_id)
                 user["pending_question"] = None
 
         # Fetch sliding window conversation history

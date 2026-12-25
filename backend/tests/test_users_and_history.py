@@ -34,44 +34,34 @@ def setup_test_database(monkeypatch):
     yield test_engine
 
 
-def test_user_onboarding_state_machine():
+def test_user_onboarding_step_null_until_location_provided():
+    """New users start with onboarding_step=None and no name_changes_count until location is set."""
     phone = "919988776655"
 
-    # Step 1: New user created
+    # Step 1: New user created with onboarding_step=None and no name_changes_count
     user = user_service.get_or_create_user(phone)
     assert user["user_id"] == phone
-    assert user["onboarding_step"] == "ask_name"
+    assert user["onboarding_step"] is None
+    assert user["location"] is None
+    assert "name_changes_count" not in user
     assert user["is_new"] is True
+    assert not hasattr(user_service, "handle_onboarding_turn")
 
-    # First interaction: bot prompts for government name
-    prompt1 = user_service.handle_onboarding_turn(user, "Hello")
-    assert "official full name (government name)" in prompt1
+    # Step 2: Clearing pending question while location is still missing keeps onboarding_step=None
+    user_service.set_pending_location_question(phone, "What crops grow here?")
+    assert user_service.get_or_create_user(phone)["onboarding_step"] == "awaiting_location_for_query"
+    assert user_service.clear_pending_location_question(phone) is None
+    assert user_service.get_or_create_user(phone)["onboarding_step"] is None
 
-    # Step 2: Farmer replies with name
-    user = user_service.get_or_create_user(phone)
-    user["is_new"] = False
-    prompt2 = user_service.handle_onboarding_turn(user, "Ramesh Patel")
-    assert "Thank you, Ramesh Patel!" in prompt2
-    assert "District and State" in prompt2
-
-    # Verify user table updated
-    updated_user = user_service.get_or_create_user(phone)
-    assert updated_user["name"] == "Ramesh Patel"
-    assert updated_user["onboarding_step"] == "ask_location"
-
-    # Step 3: Farmer replies with location
-    prompt3 = user_service.handle_onboarding_turn(updated_user, "Anand, Gujarat")
-    assert "Welcome to ASK KISAN, Ramesh Patel!" in prompt3
-    assert "Anand, Gujarat" in prompt3
-
-    # Verify onboarding completed
+    # Step 3: Providing location sets onboarding_step='completed'
+    user_service.save_user_location(phone, "Anand, Gujarat")
     completed_user = user_service.get_or_create_user(phone)
     assert completed_user["location"] == "Anand, Gujarat"
     assert completed_user["onboarding_step"] == "completed"
 
-    # Step 4: Next question returns None (proceeds to standard RAG)
-    res = user_service.handle_onboarding_turn(completed_user, "How to grow cotton?")
-    assert res is None
+    # Step 4: Clearing pending question once location exists keeps onboarding_step='completed'
+    assert user_service.clear_pending_location_question(phone) == "completed"
+    assert user_service.get_or_create_user(phone)["onboarding_step"] == "completed"
 
 
 def test_new_user_bypasses_onboarding_and_records_history_and_usage(monkeypatch):
@@ -333,75 +323,28 @@ def test_record_token_usage_atomic_upsert():
 def test_user_can_update_location():
     phone = "919333444555"
     user = user_service.get_or_create_user(phone)
-    # Complete 3-turn onboarding
-    user_service.handle_onboarding_turn(user, "Hello")
-    u1 = user_service.get_or_create_user(phone)
-    user_service.handle_onboarding_turn(u1, "Anil Sharma")
-    u2 = user_service.get_or_create_user(phone)
-    user_service.handle_onboarding_turn(u2, "Bhopal, MP")
+    assert user["onboarding_step"] is None
 
+    # Save initial location -> onboarding_step becomes 'completed'
+    user_service.save_user_location(phone, "Bhopal, MP")
     completed_user = user_service.get_or_create_user(phone)
     assert completed_user["onboarding_step"] == "completed"
     assert completed_user["location"] == "Bhopal, MP"
 
     # Farmer asks to change location
-    req_prompt = user_service.handle_onboarding_turn(completed_user, "I want to change my location")
+    req_prompt = user_service.handle_location_update_turn(completed_user, "I want to change my location")
     assert "Please enter your new location" in req_prompt
 
     # Farmer provides new location
     updating_user = user_service.get_or_create_user(phone)
     assert updating_user["onboarding_step"] == "updating_location"
-    conf_prompt = user_service.handle_onboarding_turn(updating_user, "Indore, Madhya Pradesh")
-    assert "successfully updated to Indore, Madhya Pradesh" in conf_prompt
+    conf_prompt = user_service.handle_location_update_turn(updating_user, "Indore, Madhya Pradesh")
+    assert "updated to Indore, Madhya Pradesh" in conf_prompt
 
     # Verify database has new location
     final_user = user_service.get_or_create_user(phone)
     assert final_user["location"] == "Indore, Madhya Pradesh"
     assert final_user["onboarding_step"] == "completed"
-
-
-def test_user_can_update_name_only_once_with_aadhar_requirement():
-    phone = "919777888999"
-    user = user_service.get_or_create_user(phone)
-    # Complete 3-turn onboarding
-    user_service.handle_onboarding_turn(user, "Hello")
-    u1 = user_service.get_or_create_user(phone)
-    user_service.handle_onboarding_turn(u1, "Karan Singh")
-    u2 = user_service.get_or_create_user(phone)
-    user_service.handle_onboarding_turn(u2, "Jaipur, Rajasthan")
-
-    completed_user = user_service.get_or_create_user(phone)
-    assert completed_user["name_changes_count"] == 0
-
-    # First name change request
-    req1 = user_service.handle_onboarding_turn(completed_user, "Please update my name")
-    assert "name changes can only be performed once" in req1
-    assert "Aadhaar card or equivalent government-issued document" in req1
-    assert "**" not in req1
-
-    # Farmer submits official name
-    updating_user = user_service.get_or_create_user(phone)
-    assert updating_user["onboarding_step"] == "updating_name"
-    conf1 = user_service.handle_onboarding_turn(updating_user, "Karan Singh Rathore")
-    assert "Your official name has been updated" in conf1
-    assert "Karan Singh Rathore" in conf1
-
-    # Verify database state
-    updated_user = user_service.get_or_create_user(phone)
-    assert updated_user["name"] == "Karan Singh Rathore"
-    assert updated_user["name_changes_count"] == 1
-    assert updated_user["onboarding_step"] == "completed"
-
-    # Second name change request must be refused
-    req2 = user_service.handle_onboarding_turn(updated_user, "Change my name again")
-    assert "already been updated once" in req2
-    assert "contact Ask Kisan Admin" in req2
-    assert "support@askkisan.in" in req2
-
-    # Verify name did not change
-    after_attempt = user_service.get_or_create_user(phone)
-    assert after_attempt["name"] == "Karan Singh Rathore"
-    assert after_attempt["name_changes_count"] == 1
 
 
 def test_user_migration_from_phone_to_bsuid():
@@ -418,16 +361,13 @@ def test_user_migration_from_phone_to_bsuid():
     phone = f"9198{uuid.uuid4().hex[:8]}"
     bsuid = f"IN.{uuid.uuid4().hex[:16]}"
 
-    # 1. User starts out with only phone number
-    user = user_service.get_or_create_user(phone)
+    # 1. User starts out with only phone number and display name
+    user = user_service.get_or_create_user(phone, display_name="Suresh Kumar")
     assert user["user_id"] == phone
-    assert user["onboarding_step"] == "ask_name"
+    assert user["onboarding_step"] is None
 
-    # Complete onboarding
-    user["is_new"] = False
-    user_service.handle_onboarding_turn(user, "Suresh Kumar")
-    u_loc = user_service.get_or_create_user(phone)
-    user_service.handle_onboarding_turn(u_loc, "Nashik, Maharashtra")
+    # Save location -> onboarding_step transitions to 'completed'
+    user_service.save_user_location(phone, "Nashik, Maharashtra")
 
     # Save a chat turn and token usage under phone
     history_service.save_chat_turn(phone, "user", "How to grow onions?", tokens=10)
@@ -605,7 +545,7 @@ def test_non_location_reply_does_not_corrupt_users_location(monkeypatch):
 
     user_after = user_service.get_or_create_user(phone)
     assert user_after["location"] is None
-    assert user_after["onboarding_step"] == "completed"
+    assert user_after["onboarding_step"] is None
     assert user_after["pending_question"] is None
 
 
@@ -787,7 +727,7 @@ def test_location_decline_answers_pending_question_with_accuracy_note(monkeypatc
 
     user_after = user_service.get_or_create_user(uid)
     assert user_after["location"] is None
-    assert user_after["onboarding_step"] == "completed"
+    assert user_after["onboarding_step"] is None
     assert user_after["pending_question"] is None
 
 
@@ -891,8 +831,7 @@ def test_fpos_table_and_users_fpo_id_foreign_key_and_init_db_migration():
                 "name VARCHAR(255), "
                 "location VARCHAR(255), "
                 "user_type VARCHAR(50) NOT NULL DEFAULT 'Free', "
-                "onboarding_step VARCHAR(50) NOT NULL DEFAULT 'ask_name', "
-                "name_changes_count INTEGER NOT NULL DEFAULT 0, "
+                "onboarding_step VARCHAR(50) NULL DEFAULT NULL, "
                 "pending_question TEXT)"
             )
         )

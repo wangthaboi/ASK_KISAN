@@ -8,7 +8,7 @@ CREATE TABLE IF NOT EXISTS users (
     name VARCHAR(255),
     location VARCHAR(255),
     user_type VARCHAR(50) NOT NULL DEFAULT 'Free',
-    onboarding_step VARCHAR(50) NOT NULL DEFAULT 'ask_name',
+    onboarding_step VARCHAR(50) NULL DEFAULT NULL,
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
 );
