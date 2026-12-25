@@ -11,7 +11,6 @@ from typing import Any, Literal
 
 import httpx
 from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Query, Request, Response
-from pydantic import BaseModel
 
 from app.config import (
     WHATSAPP_APP_SECRET,

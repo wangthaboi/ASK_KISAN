@@ -14,8 +14,9 @@ from typing import Any
 
 from sqlalchemy import text
 
-from app.config import RAG_SIMILARITY_THRESHOLD
+from app.config import RAG_SIMILARITY_THRESHOLD, UPSTASH_REDIS_CACHE_TTL_SECONDS
 from app.database.db import engine
+from app.services import redis_service
 
 logger = logging.getLogger(__name__)
 
@@ -34,14 +35,16 @@ _VECTOR_INDEX_CACHE: dict[str, Any] = {
 _PGVECTOR_AVAILABLE: bool | None = None
 
 
-def clear_retrieval_cache() -> None:
-    """Reset the in-memory vector cache and pgvector capability probe."""
+def clear_retrieval_cache(invalidate_shared: bool = True) -> None:
+    """Reset the in-memory vector cache, pgvector probe, and optionally shared Redis RAG cache."""
     global _PGVECTOR_AVAILABLE
     _VECTOR_INDEX_CACHE["entries"] = None
     _VECTOR_INDEX_CACHE["expires_at"] = 0.0
     _VECTOR_INDEX_CACHE["dimension"] = 0
     _VECTOR_INDEX_CACHE["engine_id"] = None
     _PGVECTOR_AVAILABLE = None
+    if invalidate_shared and not _is_mocked_engine():
+        redis_service.bump_rag_cache_version()
 
 
 def get_embedding_model():
@@ -306,7 +309,7 @@ def _load_compact_vector_cache(query_dim: int) -> list[tuple[str, int, array]] |
                         "Vector count exceeded MAX_CACHED_VECTORS (%d); bypassing RAM cache.",
                         MAX_CACHED_VECTORS,
                     )
-                    clear_retrieval_cache()
+                    clear_retrieval_cache(invalidate_shared=False)
                     return None
     except Exception as exc:
         logger.warning("Database retrieval cache load failed: %s", exc)
@@ -319,40 +322,85 @@ def _load_compact_vector_cache(query_dim: int) -> list[tuple[str, int, array]] |
     return entries
 
 
+def _serialize_results(results: list[RetrievedRecord]) -> list[dict[str, Any]]:
+    return [
+        {
+            "source_table": r.source_table,
+            "source_id": int(r.source_id),
+            "content": r.content,
+            "score": float(r.score),
+        }
+        for r in results
+    ]
+
+
+def _deserialize_results(payload: Any) -> list[RetrievedRecord] | None:
+    if not isinstance(payload, list):
+        return None
+    try:
+        return [
+            RetrievedRecord(
+                source_table=str(item["source_table"]),
+                source_id=int(item["source_id"]),
+                content=str(item["content"]),
+                score=float(item["score"]),
+            )
+            for item in payload
+        ]
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 def retrieve(query: str, limit: int = 5, min_score: float = RAG_SIMILARITY_THRESHOLD) -> list[RetrievedRecord]:
-    """Rank embeddings via native pgvector on PostgreSQL or a memory-bounded cache fallback."""
+    """Rank embeddings via Redis cache, native pgvector on PostgreSQL, or memory-bounded fallback."""
+    cache_key: str | None = None
+    use_mock = _is_mocked_engine()
+    if not use_mock and query and query.strip():
+        cache_version = redis_service.get_rag_cache_version()
+        if cache_version is not None:
+            cache_key = redis_service.build_rag_cache_key(query, limit, min_score, cache_version)
+            cached = _deserialize_results(redis_service.redis_get_json(cache_key))
+            if cached is not None:
+                return cached
+
     query_vector = embed_query(query)
     if not query_vector:
         return []
 
+    results: list[RetrievedRecord] | None = None
     if _can_use_pgvector(len(query_vector)):
         pg_results = _retrieve_via_pgvector(query_vector, limit, min_score)
         if pg_results is not None:
-            return pg_results
+            results = pg_results
 
-    if _is_mocked_engine():
-        return _retrieve_direct_unindexed(query_vector, limit, min_score)
+    if results is None:
+        if use_mock:
+            return _retrieve_direct_unindexed(query_vector, limit, min_score)
 
-    entries = _load_compact_vector_cache(len(query_vector))
-    if entries is None:
-        return _retrieve_direct_unindexed(query_vector, limit, min_score)
+        entries = _load_compact_vector_cache(len(query_vector))
+        if entries is None:
+            results = _retrieve_direct_unindexed(query_vector, limit, min_score)
+        else:
+            query_arr = _normalize_to_float_array(query_vector)
+            if query_arr is None:
+                return []
 
-    query_arr = _normalize_to_float_array(query_vector)
-    if query_arr is None:
-        return []
+            top_heap: list[tuple[float, str, int]] = []
+            for source_table, source_id, vec_arr in entries:
+                score = _dot_unit_arrays(query_arr, vec_arr)
+                if score >= min_score:
+                    item = (score, source_table, source_id)
+                    if len(top_heap) < limit:
+                        heapq.heappush(top_heap, item)
+                    elif score > top_heap[0][0]:
+                        heapq.heapreplace(top_heap, item)
 
-    top_heap: list[tuple[float, str, int]] = []
-    for source_table, source_id, vec_arr in entries:
-        score = _dot_unit_arrays(query_arr, vec_arr)
-        if score >= min_score:
-            item = (score, source_table, source_id)
-            if len(top_heap) < limit:
-                heapq.heappush(top_heap, item)
-            elif score > top_heap[0][0]:
-                heapq.heapreplace(top_heap, item)
+            top_sorted = sorted(top_heap, key=lambda item: item[0], reverse=True)
+            results = _fetch_contents_for_matches(top_sorted)
 
-    top_sorted = sorted(top_heap, key=lambda item: item[0], reverse=True)
-    return _fetch_contents_for_matches(top_sorted)
+    if cache_key is not None:
+        redis_service.redis_set_json(cache_key, _serialize_results(results), UPSTASH_REDIS_CACHE_TTL_SECONDS)
+    return results
 
 
 def format_context(results: list[RetrievedRecord]) -> str:

@@ -27,6 +27,7 @@ from app.services.query import (
     normalize_whatsapp_formatting,
     resolve_followup_selection,
 )
+from app.services.redis_service import cache_faq_answer, get_cached_faq_answer
 
 
 @asynccontextmanager
@@ -187,8 +188,14 @@ async def query(request: Request, payload: QueryRequest) -> QueryResponse:
                 session_id=session_id,
             )
 
-        answer, sources = answer_question(resolved_question, payload.language)
-        answer = normalize_whatsapp_formatting(answer)
+        cached_faq = get_cached_faq_answer(resolved_question, payload.language) if not web_history else None
+        if cached_faq is not None:
+            answer, sources = cached_faq
+        else:
+            answer, sources = answer_question(resolved_question, payload.language)
+            answer = normalize_whatsapp_formatting(answer)
+            if not web_history:
+                cache_faq_answer(resolved_question, payload.language, answer, sources)
         save_web_session_turn(session_id, "user", payload.question)
         save_web_session_turn(session_id, "assistant", answer)
     except Exception as error:

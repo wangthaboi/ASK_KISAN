@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 
 from google import genai
 from google.genai import types as genai_types
@@ -252,12 +253,19 @@ _GEMINI_COOLDOWN_UNTIL: float = 0.0
 
 
 def trigger_gemini_failover() -> None:
-    """Activate Gemini circuit breaker cooldown during rate limits."""
+    """Activate Gemini circuit breaker cooldown locally and in shared Redis during rate limits."""
     global _GEMINI_COOLDOWN_UNTIL
-    import time
-    _GEMINI_COOLDOWN_UNTIL = time.time() + GEMINI_FAILOVER_COOLDOWN_SECONDS
+    from app.services import redis_service
+
+    cooldown_until = time.time() + GEMINI_FAILOVER_COOLDOWN_SECONDS
+    _GEMINI_COOLDOWN_UNTIL = cooldown_until
     logger.warning(
         "Gemini rate limit or quota exceeded. Failing over to Groq for %s seconds.",
+        GEMINI_FAILOVER_COOLDOWN_SECONDS,
+    )
+    redis_service.redis_set_str(
+        redis_service.GEMINI_COOLDOWN_KEY,
+        str(cooldown_until),
         GEMINI_FAILOVER_COOLDOWN_SECONDS,
     )
     try:
@@ -267,21 +275,33 @@ def trigger_gemini_failover() -> None:
 
 
 def check_and_recover_gemini_status() -> bool:
-    """Check if Gemini cooldown has elapsed and reset the circuit breaker flag."""
+    """Check if Gemini cooldown has elapsed (locally or via Redis) and reset circuit breaker flag."""
     global _GEMINI_COOLDOWN_UNTIL
-    import time
+    from app.services import redis_service
+
     now = time.time()
     if _GEMINI_COOLDOWN_UNTIL > 0:
         if now < _GEMINI_COOLDOWN_UNTIL:
             return False  # Still in cooldown
         # Cooldown expired! Recover state
         _GEMINI_COOLDOWN_UNTIL = 0.0
+        redis_service.redis_delete(redis_service.GEMINI_COOLDOWN_KEY)
         logger.info("Gemini cooldown expired. Circuit breaker reset.")
         try:
             set_app_setting("gemini_circuit_breaker_active", "false")
         except Exception as exc:
             logger.warning("Could not reset circuit breaker flag in app_settings: %s", exc)
         return True
+
+    remote_raw = redis_service.redis_get_str(redis_service.GEMINI_COOLDOWN_KEY)
+    if remote_raw is not None:
+        try:
+            remote_until = float(remote_raw)
+        except (TypeError, ValueError):
+            remote_until = 0.0
+        if now < remote_until:
+            _GEMINI_COOLDOWN_UNTIL = remote_until
+            return False
     return True
 
 

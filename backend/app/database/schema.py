@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 
 from sqlalchemy import (
     Boolean,
@@ -146,13 +147,22 @@ CACHE_TTL_SECONDS = 30.0
 
 
 def get_app_setting(key: str, default: str | None = None, eng=None) -> str | None:
-    """Retrieve setting value from app_settings with a 30s in-memory TTL cache."""
-    import time
+    """Retrieve setting value from app_settings with a 30s memory + optional Redis TTL cache."""
+    from app.config import UPSTASH_REDIS_SETTINGS_TTL_SECONDS
+    from app.services import redis_service
+
     now = time.time()
+    use_shared_cache = eng is None or eng is engine
     if key in _SETTINGS_CACHE:
         val, expires_at = _SETTINGS_CACHE[key]
         if now < expires_at:
             return val
+
+    if use_shared_cache:
+        redis_val = redis_service.redis_get_str(redis_service.build_app_setting_key(key))
+        if redis_val is not None:
+            _SETTINGS_CACHE[key] = (redis_val, now + CACHE_TTL_SECONDS)
+            return redis_val
 
     target_engine = eng or engine
     try:
@@ -163,6 +173,12 @@ def get_app_setting(key: str, default: str | None = None, eng=None) -> str | Non
             if row is not None:
                 val = str(row[0])
                 _SETTINGS_CACHE[key] = (val, now + CACHE_TTL_SECONDS)
+                if use_shared_cache:
+                    redis_service.redis_set_str(
+                        redis_service.build_app_setting_key(key),
+                        val,
+                        UPSTASH_REDIS_SETTINGS_TTL_SECONDS,
+                    )
                 return val
     except Exception:
         pass
@@ -171,8 +187,11 @@ def get_app_setting(key: str, default: str | None = None, eng=None) -> str | Non
 
 
 def set_app_setting(key: str, value: str, description: str | None = None, eng=None) -> None:
-    """Set or update setting in app_settings table and invalidate/update cache."""
-    import time
+    """Set or update setting in app_settings table and invalidate/update memory + Redis caches."""
+    from app.config import UPSTASH_REDIS_SETTINGS_TTL_SECONDS
+    from app.services import redis_service
+
+    use_shared_cache = eng is None or eng is engine
     target_engine = eng or engine
     with target_engine.begin() as conn:
         existing = conn.execute(
@@ -191,6 +210,12 @@ def set_app_setting(key: str, value: str, description: str | None = None, eng=No
                 )
             )
     _SETTINGS_CACHE[key] = (value, time.time() + CACHE_TTL_SECONDS)
+    if use_shared_cache:
+        redis_service.redis_set_str(
+            redis_service.build_app_setting_key(key),
+            value,
+            UPSTASH_REDIS_SETTINGS_TTL_SECONDS,
+        )
 
 
 DEFAULT_TIERS = [

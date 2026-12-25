@@ -3,7 +3,7 @@ import json
 import logging
 from sqlalchemy import text
 from app.database.db import engine
-from app.rag.retrieval import embed_text, get_embedding_model
+from app.rag.retrieval import embed_text, get_embedding_model  # noqa: F401 (re-exported for callers/tests)
 
 logger = logging.getLogger(__name__)
 

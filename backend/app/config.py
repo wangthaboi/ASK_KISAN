@@ -33,9 +33,6 @@ GROQ_MODEL = os.getenv("GROQ_MODEL", os.getenv("CHAT_MODEL", "qwen/qwen3.8-27b")
 ENABLE_GROQ_FALLBACK = os.getenv("ENABLE_GROQ_FALLBACK", "true").lower() in ("true", "1", "yes")
 GEMINI_FAILOVER_COOLDOWN_SECONDS = int(os.getenv("GEMINI_FAILOVER_COOLDOWN_SECONDS", "60"))
 
-# Active Chat Model
-CHAT_MODEL = GEMINI_MODEL if LLM_PROVIDER == "gemini" else GROQ_MODEL
-
 # WhatsApp API Configs
 WHATSAPP_TOKEN = os.getenv("WHATSAPP_TOKEN")
 WHATSAPP_PHONE_NUMBER_ID = os.getenv("WHATSAPP_PHONE_NUMBER_ID")
@@ -48,6 +45,13 @@ ADMIN_API_KEY = os.getenv("ADMIN_API_KEY")
 # Application-layer Chat History Encryption
 CHAT_ENCRYPTION_KEY = os.getenv("CHAT_ENCRYPTION_KEY")
 CHAT_ENCRYPTION_REQUIRED = os.getenv("CHAT_ENCRYPTION_REQUIRED", "false").lower() in ("true", "1", "yes")
+
+# Upstash Redis (Optional fail-open backend cache via REST API)
+UPSTASH_REDIS_REST_URL = os.getenv("UPSTASH_REDIS_REST_URL")
+UPSTASH_REDIS_REST_TOKEN = os.getenv("UPSTASH_REDIS_REST_TOKEN")
+UPSTASH_REDIS_CACHE_TTL_SECONDS = int(os.getenv("UPSTASH_REDIS_CACHE_TTL_SECONDS", "300"))
+UPSTASH_REDIS_SETTINGS_TTL_SECONDS = int(os.getenv("UPSTASH_REDIS_SETTINGS_TTL_SECONDS", "30"))
+UPSTASH_REDIS_FAQ_TTL_SECONDS = int(os.getenv("UPSTASH_REDIS_FAQ_TTL_SECONDS", "3600"))
 
 CORS_ORIGINS = [
 	origin.strip()

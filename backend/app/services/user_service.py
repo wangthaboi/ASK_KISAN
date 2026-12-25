@@ -11,7 +11,6 @@ from app.database.schema import (
     users_table,
     daily_token_usage_table,
     chat_history_table,
-    init_db,
 )
 from app.services.crypto_service import decrypt_text, encrypt_text
 from app.services.history_service import parse_option_selection

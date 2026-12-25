@@ -3,7 +3,7 @@ from app.config import (
     GEMINI_API_KEY,
     GROQ_API_KEY,
 )
-from app.rag.retrieval import embed_text
+from app.rag.retrieval import embed_query
 from app.services.query import execute_chat_completion
 
 
@@ -24,10 +24,6 @@ Later you will receive retrieved context from a vector database.
 
 If you don't know something, say so instead of making it up.
 """
-
-
-def embed_query(query: str):
-    return embed_text(query)
 
 
 def ask_llm(query: str):

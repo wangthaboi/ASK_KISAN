@@ -14,10 +14,10 @@ def get_database_url() -> str:
         return url
 
     if DB_HOST and DB_USER:
-        port = int(DB_PORT) if DB_PORT else 3306
+        port = int(DB_PORT) if DB_PORT else 5432
         return (
-            f"mysql+pymysql://{DB_USER}:{DB_PASSWORD or ''}"
-            f"@{DB_HOST}:{port}/{DB_NAME or ''}"
+            f"postgresql+psycopg2://{DB_USER}:{DB_PASSWORD or ''}"
+            f"@{DB_HOST}:{port}/{DB_NAME or 'postgres'}"
         )
 
     # Fallback in-memory database for testing and offline development

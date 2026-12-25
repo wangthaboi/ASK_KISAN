@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import logging
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select
 from app.database.db import engine
-from app.database.schema import daily_token_usage_table, user_tiers_table, init_db
+from app.database.schema import daily_token_usage_table, user_tiers_table
 
 logger = logging.getLogger(__name__)
 
@@ -92,20 +92,6 @@ def record_token_usage(user_id: str, tokens: int = 0, increment_request: bool = 
                         "request_count": daily_token_usage_table.c.request_count + req_inc,
                         "updated_at": func.now(),
                     },
-                )
-                conn.execute(stmt)
-            elif dialect == "mysql":
-                from sqlalchemy.dialects.mysql import insert as mysql_insert
-                stmt = mysql_insert(daily_token_usage_table).values(
-                    user_id=user_id,
-                    usage_date=today_date,
-                    tokens_used=tokens,
-                    request_count=req_inc,
-                )
-                stmt = stmt.on_duplicate_key_update(
-                    tokens_used=daily_token_usage_table.c.tokens_used + tokens,
-                    request_count=daily_token_usage_table.c.request_count + req_inc,
-                    updated_at=func.now(),
                 )
                 conn.execute(stmt)
             else:
