@@ -16,10 +16,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 
-# Install Python dependencies
+# Install Python dependencies (generous timeout/retries for large ML wheels under buildx emulation)
 COPY requirements.txt .
-RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir --default-timeout=120 --retries 5 --upgrade pip && \
+    pip install --no-cache-dir --default-timeout=120 --retries 5 -r requirements.txt
 
 
 # ==========================================

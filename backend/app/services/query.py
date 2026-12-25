@@ -4,16 +4,17 @@ from __future__ import annotations
 
 import logging
 import re
-from openai import OpenAI
+
+from google import genai
+from google.genai import types as genai_types
+from groq import Groq
 
 from app.config import (
     ENABLE_GROQ_FALLBACK,
     GEMINI_API_KEY,
-    GEMINI_BASE_URL,
     GEMINI_FAILOVER_COOLDOWN_SECONDS,
     GEMINI_MODEL,
     GROQ_API_KEY,
-    GROQ_BASE_URL,
     GROQ_MODEL,
     LLM_PROVIDER,
 )
@@ -327,17 +328,66 @@ def get_active_provider() -> str:
 
 
 def get_gemini_client():
-    """Initialize client for Google Gemini using OpenAI-compatible endpoint."""
-    return OpenAI(api_key=GEMINI_API_KEY, base_url=GEMINI_BASE_URL)
+    """Initialize native Google GenAI client for Gemini."""
+    return genai.Client(api_key=GEMINI_API_KEY)
 
 
 def get_groq_client():
-    """Initialize dedicated Groq client, falling back to OpenAI base_url adapter if needed."""
-    try:
-        from groq import Groq
-        return Groq(api_key=GROQ_API_KEY)
-    except ImportError:
-        return OpenAI(api_key=GROQ_API_KEY, base_url=GROQ_BASE_URL)
+    """Initialize native Groq client."""
+    return Groq(api_key=GROQ_API_KEY)
+
+
+def _run_gemini_completion(messages: list[dict], temperature: float) -> tuple[str, int]:
+    """Execute chat completion via native Google GenAI SDK."""
+    system_parts: list[str] = []
+    contents: list[genai_types.Content] = []
+    for msg in messages:
+        role = msg.get("role", "user")
+        text_val = msg.get("content", "")
+        if role == "system":
+            if text_val:
+                system_parts.append(text_val)
+            continue
+        genai_role = "model" if role == "assistant" else "user"
+        contents.append(
+            genai_types.Content(
+                role=genai_role,
+                parts=[genai_types.Part.from_text(text=text_val)],
+            )
+        )
+
+    config = genai_types.GenerateContentConfig(
+        system_instruction="\n\n".join(system_parts) if system_parts else None,
+        temperature=temperature,
+    )
+    client = get_gemini_client()
+    response = client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=contents,
+        config=config,
+    )
+    answer = getattr(response, "text", None)
+    if not answer:
+        raise RuntimeError("The language model returned an empty answer.")
+    usage = getattr(response, "usage_metadata", None)
+    tokens = (getattr(usage, "total_token_count", 0) or 0) if usage else 0
+    return answer, tokens
+
+
+def _run_groq_completion(messages: list[dict], temperature: float) -> tuple[str, int]:
+    """Execute chat completion via native Groq SDK."""
+    client = get_groq_client()
+    response = client.chat.completions.create(
+        model=GROQ_MODEL,
+        temperature=temperature,
+        messages=messages,
+    )
+    answer = response.choices[0].message.content
+    if not answer:
+        raise RuntimeError("The language model returned an empty answer.")
+    usage = getattr(response, "usage", None)
+    tokens = (getattr(usage, "total_tokens", 0) or 0) if usage else 0
+    return answer, tokens
 
 
 def execute_chat_completion(
@@ -349,56 +399,17 @@ def execute_chat_completion(
 
     if provider == "gemini":
         try:
-            client = get_gemini_client()
-            response = client.chat.completions.create(
-                model=GEMINI_MODEL,
-                temperature=temperature,
-                messages=messages,
-            )
-            answer = response.choices[0].message.content
-            if not answer:
-                raise RuntimeError("The language model returned an empty answer.")
-            tokens = (
-                getattr(response.usage, "total_tokens", 0)
-                if getattr(response, "usage", None)
-                else 0
-            )
+            answer, tokens = _run_gemini_completion(messages, temperature)
             return answer, tokens, "gemini"
         except Exception as exc:
             if is_rate_limit_or_quota_error(exc) and is_groq_fallback_enabled() and GROQ_API_KEY:
                 trigger_gemini_failover()
-                groq_client = get_groq_client()
-                response = groq_client.chat.completions.create(
-                    model=GROQ_MODEL,
-                    temperature=temperature,
-                    messages=messages,
-                )
-                answer = response.choices[0].message.content
-                if not answer:
-                    raise RuntimeError("Groq language model returned an empty answer.")
-                tokens = (
-                    getattr(response.usage, "total_tokens", 0)
-                    if getattr(response, "usage", None)
-                    else 0
-                )
+                answer, tokens = _run_groq_completion(messages, temperature)
                 return answer, tokens, "groq-fallback"
             raise exc
 
     # Direct Groq or Groq Fallback during active cooldown
-    client = get_groq_client()
-    response = client.chat.completions.create(
-        model=GROQ_MODEL,
-        temperature=temperature,
-        messages=messages,
-    )
-    answer = response.choices[0].message.content
-    if not answer:
-        raise RuntimeError("The language model returned an empty answer.")
-    tokens = (
-        getattr(response.usage, "total_tokens", 0)
-        if getattr(response, "usage", None)
-        else 0
-    )
+    answer, tokens = _run_groq_completion(messages, temperature)
     return answer, tokens, "groq-fallback" if provider == "groq-fallback" else "groq"
 
 

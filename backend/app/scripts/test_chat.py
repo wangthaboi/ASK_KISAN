@@ -1,14 +1,10 @@
-from openai import OpenAI
 from app.config import (
-    OPENAI_API_KEY,
-    EMBEDDING_MODEL,
     LLM_PROVIDER,
     GEMINI_API_KEY,
     GROQ_API_KEY,
 )
+from app.rag.retrieval import embed_text
 from app.services.query import execute_chat_completion
-
-embedding_client = OpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY else None
 
 
 SYSTEM_PROMPT = """
@@ -31,14 +27,7 @@ If you don't know something, say so instead of making it up.
 
 
 def embed_query(query: str):
-    if not embedding_client:
-        raise RuntimeError("OPENAI_API_KEY is not configured for embeddings.")
-    response = embedding_client.embeddings.create(
-        model=EMBEDDING_MODEL,
-        input=query
-    )
-
-    return response.data[0].embedding
+    return embed_text(query)
 
 
 def ask_llm(query: str):

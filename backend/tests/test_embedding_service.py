@@ -267,3 +267,32 @@ def test_retrieval_compact_cache_and_invalidation(mock_embedding_db, monkeypatch
     second = retrieval.retrieve("wheat", min_score=0.5)
     assert len(second) == 1
     assert second[0].content == "Wheat guide"
+
+
+def test_shared_embedding_model_singleton(monkeypatch):
+    """Verify embedding_service and retrieval share one FastEmbed model instance with no OpenAI fallback."""
+    import sys
+    import types
+    from app.rag import retrieval
+
+    monkeypatch.setattr(retrieval, "_fastembed_model", None)
+    init_calls = []
+
+    class FakeTextEmbedding:
+        def __init__(self, model_name):
+            init_calls.append(model_name)
+
+        def embed(self, texts):
+            return [[0.25, 0.75] for _ in texts]
+
+    fake_fastembed = types.ModuleType("fastembed")
+    fake_fastembed.TextEmbedding = FakeTextEmbedding
+    monkeypatch.setitem(sys.modules, "fastembed", fake_fastembed)
+
+    vec_sync = embedding_service.generate_embedding("wheat")
+    vec_query = retrieval.embed_query("wheat")
+
+    assert vec_sync == [0.25, 0.75]
+    assert vec_query == [0.25, 0.75]
+    assert len(init_calls) == 1
+    assert embedding_service.get_embedding_model() is retrieval.get_embedding_model()

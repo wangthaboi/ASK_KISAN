@@ -8,17 +8,19 @@ import heapq
 import json
 import logging
 import math
+import threading
 import time
 from typing import Any
 
 from sqlalchemy import text
 
-from app.config import EMBEDDING_MODEL, OPENAI_API_KEY, RAG_SIMILARITY_THRESHOLD
+from app.config import RAG_SIMILARITY_THRESHOLD
 from app.database.db import engine
 
 logger = logging.getLogger(__name__)
 
 _fastembed_model = None
+_model_lock = threading.Lock()
 
 # Memory-bounded fallback cache for non-pgvector engines (<= ~3 MB for 2000 x 384-dim float32 vectors)
 MAX_CACHED_VECTORS = 2000
@@ -43,11 +45,13 @@ def clear_retrieval_cache() -> None:
 
 
 def get_embedding_model():
-    """Lazily load the FastEmbed model (sentence-transformers/all-MiniLM-L6-v2)."""
+    """Thread-safely load and share the FastEmbed model (sentence-transformers/all-MiniLM-L6-v2)."""
     global _fastembed_model
     if _fastembed_model is None:
-        from fastembed import TextEmbedding
-        _fastembed_model = TextEmbedding(model_name="sentence-transformers/all-MiniLM-L6-v2")
+        with _model_lock:
+            if _fastembed_model is None:
+                from fastembed import TextEmbedding
+                _fastembed_model = TextEmbedding(model_name="sentence-transformers/all-MiniLM-L6-v2")
     return _fastembed_model
 
 
@@ -59,21 +63,17 @@ class RetrievedRecord:
     score: float
 
 
+def embed_text(text_to_embed: str) -> list[float]:
+    """Generate a vector embedding using the shared local FastEmbed model."""
+    model = get_embedding_model()
+    embeddings = list(model.embed([text_to_embed]))
+    return [float(val) for val in embeddings[0]]
+
+
 def embed_query(query: str) -> list[float]:
-    """Generate vector embedding using local FastEmbed, falling back to OpenAI if configured."""
+    """Generate query embedding via the shared local FastEmbed model."""
     try:
-        model = get_embedding_model()
-        embeddings = list(model.embed([query]))
-        return [float(val) for val in embeddings[0]]
-    except ImportError:
-        if OPENAI_API_KEY:
-            try:
-                from openai import OpenAI
-                client = OpenAI(api_key=OPENAI_API_KEY)
-                return client.embeddings.create(model=EMBEDDING_MODEL, input=query).data[0].embedding
-            except Exception as err:
-                logger.warning("OpenAI embedding fallback failed: %s", err)
-        return []
+        return embed_text(query)
     except Exception as exc:
         logger.warning("Local FastEmbed embedding failed: %s", exc)
         return []

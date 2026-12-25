@@ -3,37 +3,14 @@ import json
 import logging
 from sqlalchemy import text
 from app.database.db import engine
-from app.config import OPENAI_API_KEY, EMBEDDING_MODEL
+from app.rag.retrieval import embed_text, get_embedding_model
 
 logger = logging.getLogger(__name__)
 
-_model = None
-
-
-def get_embedding_model():
-    """Lazily load FastEmbed model."""
-    global _model
-    if _model is None:
-        try:
-            from fastembed import TextEmbedding
-            _model = TextEmbedding(model_name="sentence-transformers/all-MiniLM-L6-v2")
-        except ImportError:
-            pass
-    return _model
-
 
 def generate_embedding(text_to_embed: str) -> list[float]:
-    """Generate vector embedding using FastEmbed (default) or OpenAI fallback."""
-    model = get_embedding_model()
-    if model:
-        return [float(x) for x in list(model.embed([text_to_embed]))[0]]
-
-    if OPENAI_API_KEY:
-        from openai import OpenAI
-        client = OpenAI(api_key=OPENAI_API_KEY)
-        return client.embeddings.create(model=EMBEDDING_MODEL, input=text_to_embed).data[0].embedding
-
-    raise RuntimeError("Neither fastembed nor OPENAI_API_KEY is available for embedding generation.")
+    """Generate vector embedding using the shared local FastEmbed model."""
+    return embed_text(text_to_embed)
 
 
 def sync_unindexed_records(conn) -> int:

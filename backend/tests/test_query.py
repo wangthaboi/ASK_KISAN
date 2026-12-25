@@ -84,9 +84,10 @@ def test_answer_question_generates_gemini_answer(monkeypatch):
     )
 
     mock_client = MagicMock()
-    mock_choice = MagicMock()
-    mock_choice.message.content = "Plant seeds with 1-inch spacing in rich soil."
-    mock_client.chat.completions.create.return_value.choices = [mock_choice]
+    mock_response = MagicMock()
+    mock_response.text = "Plant seeds with 1-inch spacing in rich soil."
+    mock_response.usage_metadata = MagicMock(total_token_count=75)
+    mock_client.models.generate_content.return_value = mock_response
 
     monkeypatch.setattr(query, "get_gemini_client", lambda: mock_client)
 
@@ -94,10 +95,44 @@ def test_answer_question_generates_gemini_answer(monkeypatch):
 
     assert answer == "Plant seeds with 1-inch spacing in rich soil."
     assert sources == ["crops:1"]
-    mock_client.chat.completions.create.assert_called_once()
-    call_kwargs = mock_client.chat.completions.create.call_args.kwargs
+    mock_client.models.generate_content.assert_called_once()
+    call_kwargs = mock_client.models.generate_content.call_args.kwargs
     assert call_kwargs["model"] == "gemini-3.5-flash-lite"
-    assert call_kwargs["temperature"] == 0.2
+    assert call_kwargs["config"].temperature == 0.2
+    assert "STRICT DOMAIN RESTRICTIONS" in call_kwargs["config"].system_instruction
+    assert call_kwargs["contents"][-1].role == "user"
+
+
+def test_gemini_multi_turn_history_maps_assistant_to_model(monkeypatch):
+    """Verify _run_gemini_completion maps system, user, and assistant roles natively."""
+    from unittest.mock import MagicMock
+    from app.services import query
+
+    monkeypatch.setattr(query, "GEMINI_API_KEY", "mock_gemini_key")
+    monkeypatch.setattr(query, "GEMINI_MODEL", "gemini-3.5-flash-lite")
+
+    mock_client = MagicMock()
+    mock_response = MagicMock()
+    mock_response.text = "Apply 20 kg urea per acre."
+    mock_response.usage_metadata = MagicMock(total_token_count=120)
+    mock_client.models.generate_content.return_value = mock_response
+    monkeypatch.setattr(query, "get_gemini_client", lambda: mock_client)
+
+    answer, tokens = query._run_gemini_completion(
+        [
+            {"role": "system", "content": "Be concise."},
+            {"role": "user", "content": "What crop?"},
+            {"role": "assistant", "content": "Wheat."},
+            {"role": "user", "content": "How much urea?"},
+        ],
+        temperature=0.2,
+    )
+
+    assert answer == "Apply 20 kg urea per acre."
+    assert tokens == 120
+    call_kwargs = mock_client.models.generate_content.call_args.kwargs
+    assert call_kwargs["config"].system_instruction == "Be concise."
+    assert [c.role for c in call_kwargs["contents"]] == ["user", "model", "user"]
 
 
 def test_gemini_rate_limit_falls_back_to_groq_when_enabled(monkeypatch):
@@ -119,7 +154,7 @@ def test_gemini_rate_limit_falls_back_to_groq_when_enabled(monkeypatch):
 
     # Gemini fails with 429 Rate Limit
     mock_gemini = MagicMock()
-    mock_gemini.chat.completions.create.side_effect = Exception("429 ResourceExhausted: rate limit exceeded per minute")
+    mock_gemini.models.generate_content.side_effect = Exception("429 ResourceExhausted: rate limit exceeded per minute")
     monkeypatch.setattr(query, "get_gemini_client", lambda: mock_gemini)
 
     # Groq succeeds
@@ -133,7 +168,7 @@ def test_gemini_rate_limit_falls_back_to_groq_when_enabled(monkeypatch):
 
     assert answer == "Groq fallback advisory for wheat."
     assert sources == ["crops:2"]
-    mock_gemini.chat.completions.create.assert_called_once()
+    mock_gemini.models.generate_content.assert_called_once()
     mock_groq.chat.completions.create.assert_called_once()
     assert mock_groq.chat.completions.create.call_args.kwargs["model"] == "qwen/qwen3.8-27b"
 
@@ -154,7 +189,7 @@ def test_gemini_rate_limit_raises_when_fallback_disabled(monkeypatch):
     )
 
     mock_gemini = MagicMock()
-    mock_gemini.chat.completions.create.side_effect = Exception("429 Quota Exceeded")
+    mock_gemini.models.generate_content.side_effect = Exception("429 Quota Exceeded")
     monkeypatch.setattr(query, "get_gemini_client", lambda: mock_gemini)
 
     with pytest.raises(Exception, match="429 Quota Exceeded"):
